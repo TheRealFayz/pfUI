@@ -608,10 +608,14 @@ pfUI:RegisterModule("actionbar", function ()
   -- holds the bar frames, bars[1] to bars[12]
   local bars = CreateFrame("Frame", "pfActionBar", UIParent)
 
-  -- Updates wait for the next frame, so the events of one frame share one
-  -- pass. Passes and full updates skip hidden bars, which catch up as they
+  -- Updates wait for the flusher's OnUpdate, so the events of one frame share
+  -- one pass. Passes and full updates skip hidden bars, which catch up as they
   -- show (BarShowHide). The shown buttons of a bar are its first `count` ones.
-  local scheduled
+  -- The flusher frame runs them from its OnUpdate, not RunNextFrame: 1.12
+  -- addons that replace the action API, such as SuperMacro's
+  -- GetActionCooldown, read `this`, which a RunNextFrame callback leaves nil.
+  local flusher = CreateFrame("Frame")
+  flusher:Hide()
 
   -- calls func on the buttons that show a slot: its own button and the main
   -- bar button paged to it
@@ -632,7 +636,7 @@ pfUI:RegisterModule("actionbar", function ()
   end
 
   local function Flush()
-    scheduled = nil
+    flusher:Hide()
 
     local inventory, cooldown, state = passcache.inventory, passcache.cooldown, passcache.state
     local stance, bindings = passcache.stance, passcache.bindings
@@ -673,10 +677,10 @@ pfUI:RegisterModule("actionbar", function ()
     end
   end
 
+  flusher:SetScript("OnUpdate", Flush)
+
   local function Schedule()
-    if scheduled then return end
-    scheduled = true
-    RunNextFrame(Flush)
+    flusher:Show()
   end
 
   -- queues a full update of the button in a slot
@@ -772,8 +776,8 @@ pfUI:RegisterModule("actionbar", function ()
   end
 
   -- The only unit events in the tables above; both concern the player alone.
-  -- A registration keeps its kind, so these have to go in unit-filtered from
-  -- the start -- RegisterUnitEvent over a plain registration stays plain.
+  -- Each register replaces the units, so these must not also go through a
+  -- plain RegisterEvent, which would clear the filter.
   local event_units = {
     ["UNIT_INVENTORY_CHANGED"] = "player",
     ["UNIT_PET"] = "player",

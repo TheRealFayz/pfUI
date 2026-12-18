@@ -272,12 +272,25 @@ pfUI:RegisterModule("tooltip", function ()
   -- world unit stops naming it once the cursor leaves, so a fading tooltip is
   -- left to fade -- and waits a frame: the rebuild re-points this frame's
   -- registration, which the dispatch is still walking.
+  -- The rebuild is a fresh show -- hidden, owned again, set -- because
+  -- addons such as pfQuest and Questie add their lines from the OnShow of a
+  -- child frame, which a SetUnit on a shown tooltip never fires. Hide forgets
+  -- the owner and ANCHOR_NONE clears the points, so a tooltip the default
+  -- anchor placed (ANCHOR_NONE, or ANCHOR_CURSOR in pfUI's cursor mode) is
+  -- placed by it again; any other keeps its anchor type.
   local function Retarget()
     local _, unit = GameTooltip:GetUnit()
     local _, guid = GameTooltip:GetUnitGUID()
-    if unit and GameTooltip:IsShown() and UnitGUID(unit) == guid then
-      GameTooltip:SetUnit(unit)
+    if not unit or not GameTooltip:IsShown() or UnitGUID(unit) ~= guid then return end
+
+    local owner, anchor = GameTooltip:GetOwner(), GameTooltip:GetAnchorType()
+    GameTooltip:Hide()
+    if anchor == "ANCHOR_NONE" or anchor == "ANCHOR_CURSOR" then
+      GameTooltip_SetDefaultAnchor(GameTooltip, owner)
+    else
+      GameTooltip:SetOwner(owner, anchor)
     end
+    GameTooltip:SetUnit(unit)
   end
 
   pfUI.tooltip.retarget = CreateFrame("Frame")
@@ -325,6 +338,9 @@ pfUI:RegisterModule("tooltip", function ()
           local color = UnitReactionColor[reaction]
           GameTooltipStatusBar:SetStatusBarColor_orig(color.r, color.g, color.b)
           GameTooltip:SetBackdropBorderColor(color.r, color.g, color.b)
+          -- the colour the mouseover tooltip's name gets, kept when SetUnit
+          -- rebuilds the tooltip (SetUnit itself leaves the name uncoloured)
+          GameTooltipTextLeft1:SetTextColor(GameTooltip_UnitColor(unit))
         end
         if pvptitle ~= name and pvptitle ~= "" then
           GameTooltip:AppendText(" |cff666666["..pvptitle.."]|r")
@@ -378,9 +394,7 @@ pfUI:RegisterModule("tooltip", function ()
     end
 
   if C.tooltip.aurasource == "1" or C.tooltip.spellid == "1" then
-    hooksecurefunc(GameTooltip, "SetUnitAura", function(self, ...)
-      local aura = C_UnitAuras.GetAuraDataByIndex(unpack(arg))
-      if not aura then return end
+    local function AddAuraLines(self, aura)
       if C.tooltip.aurasource == "1" then
         local caster = aura.sourceUnit and UnitName(aura.sourceUnit)
         if not caster and aura.sourceGUID then
@@ -403,6 +417,28 @@ pfUI:RegisterModule("tooltip", function ()
         self:AddLine("SpellID: " .. aura.spellId, .25,.5,1)
       end
       self:Show()
+    end
+
+    hooksecurefunc(GameTooltip, "SetUnitAura", function(self, ...)
+      local aura = C_UnitAuras.GetAuraDataByIndex(unpack(arg))
+      if aura then AddAuraLines(self, aura) end
     end)
+
+    -- The by-ID setters leave the tooltip as it was for an aura their filter
+    -- rejects. The Buff and Debuff forms put their own range in place of the
+    -- filter's.
+    local function HookByAuraInstanceID(method, range)
+      hooksecurefunc(GameTooltip, method, function(self, unit, auraInstanceID, filter)
+        if range then
+          filter = (filter or ""):gsub("HELPFUL", ""):gsub("HARMFUL", "") .. "|" .. range
+        end
+        if C_UnitAuras.IsAuraFilteredOutByInstanceID(unit, auraInstanceID, filter or "") then return end
+        local aura = C_UnitAuras.GetAuraDataByAuraInstanceID(unit, auraInstanceID)
+        if aura then AddAuraLines(self, aura) end
+      end)
+    end
+    HookByAuraInstanceID("SetUnitAuraByAuraInstanceID")
+    HookByAuraInstanceID("SetUnitBuffByAuraInstanceID", "HELPFUL")
+    HookByAuraInstanceID("SetUnitDebuffByAuraInstanceID", "HARMFUL")
   end
 end)

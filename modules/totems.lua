@@ -46,9 +46,9 @@ pfUI:RegisterModule("totems", function ()
   -- Reads what a spell does to totems: the element slot it summons a totem
   -- into (the summon effects follow the slot order), or "recall" for a spell
   -- that destroys all totems.
-  local function GetTotemEffect(spellID)
+  local function ReadTotemEffect(spellID)
     local effects = C_Spell.GetSpellEffectInfo(spellID)
-    if not effects then return end
+    if not effects then return false end
     for i = 1, 3 do
       local effect = effects[i].effect
       if effect >= SPELL_EFFECT_SUMMON_TOTEM_SLOT1 and effect <= SPELL_EFFECT_SUMMON_TOTEM_SLOT4 then
@@ -57,6 +57,20 @@ pfUI:RegisterModule("totems", function ()
         return "recall"
       end
     end
+    return false
+  end
+
+  -- A spell's effects never change, and every SPELLS_CHANGED walks the whole
+  -- spellbook: GetSpellEffectInfo is asked once per spell (up to 316 ms per
+  -- scan otherwise). false marks a spell that does nothing to totems.
+  local totemEffects = {}
+  local function GetTotemEffect(spellID)
+    local kind = totemEffects[spellID]
+    if kind == nil then
+      kind = ReadTotemEffect(spellID)
+      totemEffects[spellID] = kind
+    end
+    return kind
   end
 
   local totems = CreateFrame("Frame", "pfTotems", UIParent)
@@ -193,13 +207,15 @@ pfUI:RegisterModule("totems", function ()
     return start > 0 and C_Spell.GetSpellName(spellID) == choice.name
   end
 
+  local cooldownBuf = {} -- SpellCooldownInfo, refilled by each read
+
   -- An element needs its chosen totem when its slot is empty or holds another
   -- totem, the totem tool is there to drop it, and it is off cooldown.
   local function NeedsChoice(slot, choice)
     local haveTool, _, start = GetTotemInfo(slot)
     if IsChoiceDown(slot, choice) or (start == 0 and not haveTool) then return end
 
-    local cooldown = C_Spell.GetSpellCooldown(choice.spellID)
+    local cooldown = C_Spell.GetSpellCooldown(choice.spellID, cooldownBuf)
     return cooldown.duration == 0 or cooldown.isOnGCD
   end
 
@@ -208,7 +224,7 @@ pfUI:RegisterModule("totems", function ()
   -- nampower queues them all at once and casts them one after another.
   -- Without it each press drops one, as the client takes one cast at a time.
   totems.DropSet = function(self)
-    for _, slot in ipairs(SHAMAN_TOTEM_PRIORITIES) do
+    for _, slot in ipairs(self.order) do
       local choice = self:GetChoice(slot)
       if choice and NeedsChoice(slot, choice) then
         if not HasNampower() then
@@ -224,21 +240,21 @@ pfUI:RegisterModule("totems", function ()
   -- The buff of a totem has the totem's icon and names the totem's owner as
   -- its caster, so a unit with a buff of that icon that you cast has the
   -- buff of your totem.
-  local playerGUID -- known once in the world
   local groupUnits = { "player", "party1", "party2", "party3", "party4" }
   local unitBuffs = {} -- unit -> [icon] = true
   for _, unit in ipairs(groupUnits) do unitBuffs[unit] = {} end
+  local auraBuf = {} -- AuraData, refilled for every aura ScanUnit reads
 
   local function ScanUnit(unit)
     local icons = unitBuffs[unit]
     for icon in pairs(icons) do icons[icon] = nil end
 
     local index = 1
-    local aura = C_UnitAuras.GetAuraDataByIndex(unit, index, "HELPFUL")
+    local aura = C_UnitAuras.GetAuraDataByIndex(unit, index, "HELPFUL", auraBuf)
     while aura do
-      if aura.sourceGUID == playerGUID then icons[aura.icon] = true end
+      if IsPlayerGuid(aura.sourceGUID) then icons[aura.icon] = true end
       index = index + 1
-      aura = C_UnitAuras.GetAuraDataByIndex(unit, index, "HELPFUL")
+      aura = C_UnitAuras.GetAuraDataByIndex(unit, index, "HELPFUL", auraBuf)
     end
   end
 
@@ -384,6 +400,7 @@ pfUI:RegisterModule("totems", function ()
     GameTooltip:SetSpellByID(active and spellID or choice.spellID, false, true)
     AddHint(T["Left Click"], choice.name)
     if active then AddHint(T["Right Click"], T["Target Totem"]) end
+    AddHint(T["Shift-Drag"], T["Move Totem"])
     AddMissing(self)
     GameTooltip:Show()
 
@@ -408,6 +425,27 @@ pfUI:RegisterModule("totems", function ()
       totems:CastElement(slot)
     elseif button == "RightButton" then
       TargetTotem(slot)
+    end
+  end
+
+  -- Shift-drag an element onto another to swap their places on the bar.
+  local function ElementDragStart(self)
+    if not IsShiftKeyDown() then return end
+    totems.dragging = self
+    self:SetAlpha(.5)
+    GameTooltip:Hide()
+    self.flyout:Hide()
+  end
+
+  local function ElementDragStop(self)
+    if totems.dragging ~= self then return end
+    totems.dragging = nil
+    self:SetAlpha(1)
+    for _, target in pairs(totems.buttons) do
+      if target ~= self and target:IsVisible() and MouseIsOverHitRect(target) then
+        totems:SwapElements(self:GetID(), target:GetID())
+        return
+      end
     end
   end
 
@@ -483,7 +521,7 @@ pfUI:RegisterModule("totems", function ()
   local function SetEnter(self)
     GameTooltip:SetOwner(self, "ANCHOR_LEFT")
     GameTooltip:SetText(totems:GetSet().name)
-    for _, slot in ipairs(SHAMAN_TOTEM_PRIORITIES) do
+    for _, slot in ipairs(totems.order) do
       local choice = totems:GetChoice(slot)
       if choice then
         local icon = CreateTextureMarkup(choice.icon, 64, 64, 14, 14, .08, .92, .08, .92)
@@ -643,6 +681,9 @@ pfUI:RegisterModule("totems", function ()
     button:SetScript("OnEnter", ElementEnter)
     button:SetScript("OnLeave", ElementLeave)
     button:SetScript("OnClick", ElementClick)
+    button:RegisterForDrag("LeftButton")
+    button:SetScript("OnDragStart", ElementDragStart)
+    button:SetScript("OnDragStop", ElementDragStop)
     return button
   end
 
@@ -652,7 +693,7 @@ pfUI:RegisterModule("totems", function ()
     button.menuMixin = pfUIMenuStyleMixin
     button.icon:Hide()
     button.totems = {}
-    for _, slot in ipairs(SHAMAN_TOTEM_PRIORITIES) do
+    for slot = 1, MAX_TOTEMS do
       button.totems[slot] = button:CreateTexture(nil, "ARTWORK")
       button.totems[slot]:SetTexCoord(.08, .92, .08, .92)
     end
@@ -737,7 +778,7 @@ pfUI:RegisterModule("totems", function ()
   end
 
   local function SetSpellCooldown(cd, spellID)
-    local cooldown = C_Spell.GetSpellCooldown(spellID)
+    local cooldown = C_Spell.GetSpellCooldown(spellID, cooldownBuf)
     CooldownFrame_SetTimer(cd, cooldown.startTime, cooldown.duration, 1)
   end
 
@@ -769,7 +810,7 @@ pfUI:RegisterModule("totems", function ()
     local shown = { set }
     local anyActive, anyKnown
 
-    for _, slot in ipairs(SHAMAN_TOTEM_PRIORITIES) do
+    for _, slot in ipairs(self.order) do
       local button = self.buttons[slot]
       local choice = self:GetChoice(slot)
       local haveTool, _, start, duration, icon = GetTotemInfo(slot)
@@ -869,7 +910,50 @@ pfUI:RegisterModule("totems", function ()
     self:Refresh()
   end
 
+  -- The elements in bar order, as the engine's slots (1 fire, 2 earth, 3
+  -- water, 4 air). A value that does not name each slot once gives the
+  -- engine's order.
+  local function ParseOrder(value)
+    local order, seen = {}, {}
+    for slot in string.gfind(value or "", "%d+") do
+      slot = tonumber(slot)
+      if slot < 1 or slot > MAX_TOTEMS or seen[slot] then break end
+      seen[slot] = true
+      table.insert(order, slot)
+    end
+    if table.getn(order) == MAX_TOTEMS then return order end
+    order = {}
+    for slot = 1, MAX_TOTEMS do order[slot] = slot end
+    return order
+  end
+
+  -- the set button's four totems in a square, in bar order
+  totems.LayoutSetIcons = function(self)
+    local half = (self.iconsize - 4) / 2
+    for i, slot in ipairs(self.order) do
+      local column, row = (i - 1) % 2, math.floor((i - 1) / 2)
+      local texture = self.setbutton.totems[slot]
+      texture:SetSize(half, half)
+      texture:ClearAllPoints()
+      texture:SetPoint("TOPLEFT", self.setbutton, "TOPLEFT", 2 + column * half, -2 - row * half)
+    end
+  end
+
+  -- swaps two elements' places on the bar, and saves the order
+  totems.SwapElements = function(self, a, b)
+    local order = self.order
+    local ia, ib
+    for i, slot in ipairs(order) do
+      if slot == a then ia = i elseif slot == b then ib = i end
+    end
+    order[ia], order[ib] = b, a
+    C.totems.order = table.concat(order, ",")
+    self:LayoutSetIcons()
+    self:Refresh()
+  end
+
   totems.UpdateConfig = function(self)
+    self.order = ParseOrder(C.totems.order)
     self.iconsize = tonumber(C.totems.iconsize)
     self.direction = C.totems.direction
     self.flyoutdir = C.totems.flyout
@@ -895,13 +979,7 @@ pfUI:RegisterModule("totems", function ()
     self.setbutton = self.setbutton or CreateSetButton()
     self.setbutton:SetSize(self.iconsize, self.iconsize)
     UpdateKeybindFont(self.setbutton)
-    local half = (self.iconsize - 4) / 2
-    for i, slot in ipairs(SHAMAN_TOTEM_PRIORITIES) do
-      local column, row = (i - 1) % 2, math.floor((i - 1) / 2)
-      local texture = self.setbutton.totems[slot]
-      texture:SetSize(half, half)
-      texture:SetPoint("TOPLEFT", self.setbutton, "TOPLEFT", 2 + column * half, -2 - row * half)
-    end
+    self:LayoutSetIcons()
 
     self.recallbutton = self.recallbutton or CreateRecall()
     self.recallbutton:SetSize(self.iconsize, self.iconsize)
@@ -928,7 +1006,7 @@ pfUI:RegisterModule("totems", function ()
   local castAt = {}    -- element slot -> time of your last cast that replaces its totem
 
   local function OnCombatLog(_, _, subevent, _, sourceGUID, sourceName, _, _, destGUID, destName, _, _, spellId)
-    if subevent == "SPELL_CAST_SUCCESS" and sourceGUID == playerGUID then
+    if subevent == "SPELL_CAST_SUCCESS" and IsPlayerGuid(sourceGUID) then
       local kind = totems.kinds[spellId]
       if kind == "recall" then
         for slot = 1, MAX_TOTEMS do castAt[slot] = GetTime() end
@@ -968,7 +1046,6 @@ pfUI:RegisterModule("totems", function ()
   end
 
   local function ScanGroup()
-    playerGUID = UnitGUID("player")
     for _, unit in ipairs(groupUnits) do ScanUnit(unit) end
     totems:UpdateCoverage()
   end

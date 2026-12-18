@@ -1292,12 +1292,13 @@ pfUI:RegisterModule("equipmentmanager", function()
 
   -- Like Outfitter: the dining set stays on only while there's still
   -- health or mana to regenerate, so it comes off as soon as you're full.
+  local diningBuf = {} -- AuraData, refilled by each read; only its presence counts
   local function IsDining()
     local healthFull = UnitHealth("player") >= UnitHealthMax("player")
     local manaFull = UnitPowerType("player") ~= 0 or UnitMana("player") >= UnitManaMax("player")
     if healthFull and manaFull then return false end
     for _, name in ipairs(DINING_AURAS) do
-      if C_UnitAuras.GetAuraDataBySpellName("player", name, "HELPFUL") then return true end
+      if C_UnitAuras.GetAuraDataBySpellName("player", name, "HELPFUL", diningBuf) then return true end
     end
     return false
   end
@@ -1837,13 +1838,13 @@ pfUI:RegisterModule("equipmentmanager", function()
   btnCurrentZone:SetPoint("TOPRIGHT", editor, "TOPRIGHT", 0, EDITOR_ROW_Y[2])
   btnCurrentZone:SetText(T["Here"])
   SkinButton(btnCurrentZone)
-  btnCurrentZone:SetScript("OnEnter", function()
+  btnCurrentZone:HookScript("OnEnter", function()
     GameTooltip:SetOwner(this, "ANCHOR_RIGHT")
     GameTooltip:SetText(T["Add the current zone"], 1, 1, 1)
     GameTooltip:AddLine(GetRealZoneText() .. ((GetSubZoneText() or "") ~= "" and (" / " .. GetSubZoneText()) or ""), .8, .8, .8)
     GameTooltip:Show()
   end)
-  btnCurrentZone:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  btnCurrentZone:HookScript("OnLeave", function() GameTooltip:Hide() end)
   btnCurrentZone:SetScript("OnClick", function()
     local t = SelectedTrigger()
     if not t then return end
@@ -1983,13 +1984,13 @@ pfUI:RegisterModule("equipmentmanager", function()
   btnUnused:SetText(T["Unused"])
   SkinButton(btnUnused)
   btnUnused:SetScript("OnClick", function() ToggleSubPanel(unusedPanel) end)
-  btnUnused:SetScript("OnEnter", function()
+  btnUnused:HookScript("OnEnter", function()
     GameTooltip:SetOwner(this, "ANCHOR_RIGHT")
     GameTooltip:SetText(T["Items Not In Any Set"], 1, 1, 1)
     GameTooltip:AddLine(T["Equippable items in your bags, bank and paperdoll that no equipment set uses."], .8, .8, .8, 1)
     GameTooltip:Show()
   end)
-  btnUnused:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  btnUnused:HookScript("OnLeave", function() GameTooltip:Hide() end)
 
   local btnTriggers = CreateFrame("Button", "pfEqMgrTriggers", frame, "UIPanelButtonTemplate")
   btnTriggers:SetSize(86, 22)
@@ -1997,13 +1998,13 @@ pfUI:RegisterModule("equipmentmanager", function()
   btnTriggers:SetText(T["Triggers"])
   SkinButton(btnTriggers)
   btnTriggers:SetScript("OnClick", function() ToggleSubPanel(triggerPanel) end)
-  btnTriggers:SetScript("OnEnter", function()
+  btnTriggers:HookScript("OnEnter", function()
     GameTooltip:SetOwner(this, "ANCHOR_RIGHT")
     GameTooltip:SetText(T["Automatic Set Switching"], 1, 1, 1)
     GameTooltip:AddLine(T["Equip sets automatically when mounted, swimming, eating, in a zone, at a given time and more."], .8, .8, .8, 1)
     GameTooltip:Show()
   end)
-  btnTriggers:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  btnTriggers:HookScript("OnLeave", function() GameTooltip:Hide() end)
 
   -- Called at the end of every Refresh().
   function pfUI.equipmentmanager.RefreshExtras()

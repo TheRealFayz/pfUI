@@ -7,8 +7,8 @@ pfUI:RegisterModule("nameplates", function ()
   local UnitName = UnitName
   local UnitGUID = UnitGUID
   local UnitIsPlayer = UnitIsPlayer
+  local UnitPlayerControlled = UnitPlayerControlled
   local UnitAffectingCombat = UnitAffectingCombat
-  local UnitIsUnit = UnitIsUnit
   local UnitHealth = UnitHealth
   local UnitHealthMax = UnitHealthMax
   local UnitLevel = UnitLevel
@@ -31,18 +31,10 @@ pfUI:RegisterModule("nameplates", function ()
   -- regions are blanked at creation and never read again: a bound plate reads
   -- its unit through its "nameplateN" token, which ClassicAPI feeds every unit
   -- event (UNIT_HEALTH, UNIT_FLAGS, UNIT_TARGET, UNIT_AURA_DELTA, the casts,
-  -- ...), each registered on the plate's own frame against that token. There
+  -- ...), heard by one frame for every token and routed to its plate. There
   -- is no per-tick loop over the plates and no periodic refresh: the only
   -- OnUpdate is `driver`, shown while a castbar sweeps or the target zoom
   -- animates and hidden the moment both sets run dry.
-
-  local unitcolors = {
-    ["ENEMY_NPC"] = { .9, .2, .3, .8 },
-    ["NEUTRAL_NPC"] = { 1, 1, .3, .8 },
-    ["FRIENDLY_NPC"] = { .6, 1, 0, .8 },
-    ["ENEMY_PLAYER"] = { .9, .2, .3, .8 },
-    ["FRIENDLY_PLAYER"] = { .2, .6, 1, .8 }
-  }
 
   local combatstate = {
     -- gets overwritten by user config
@@ -187,6 +179,15 @@ pfUI:RegisterModule("nameplates", function ()
       ENEMY_PLAYER = N.enemyclassc == "1",
       FRIENDLY_PLAYER = N.friendclassc == "1",
     }
+    cfg.unitcolors = {
+      ENEMY_NPC = { GetStringColor(N.enemynpccolor) },
+      ENEMY_PLAYER = { GetStringColor(N.enemyplayercolor) },
+      NEUTRAL_NPC = { GetStringColor(N.neutralnpccolor) },
+      FRIENDLY_NPC = { GetStringColor(N.friendlynpccolor) },
+      FRIENDLY_PLAYER = { GetStringColor(N.friendlyplayercolor) },
+    }
+    cfg.petcolor = { GetStringColor(N.petcolor) }
+    cfg.tappedcolor = { GetStringColor(N.tappedcolor) }
     cfg.overlap = N.overlap == "1"
     cfg.useoverlay = cfg.overlap or N.vertical_offset ~= "0"  -- the overlay takes the clicks
     cfg.clickable = N.clickthrough ~= "1"
@@ -220,8 +221,7 @@ pfUI:RegisterModule("nameplates", function ()
       local g = UnitGUID("party"..i)
       if g then raidGuidCache[g] = UnitName("party"..i) end
     end
-    local pg = UnitGUID("player")
-    if pg then raidGuidCache[pg] = UnitName("player") end
+    raidGuidCache[UnitGUID("player")] = UnitName("player")
   end
 
   -- ============================================================================
@@ -285,7 +285,7 @@ pfUI:RegisterModule("nameplates", function ()
     local hasTarget = mobTargetGuid and mobTargetGuid ~= NULL_GUID
     local info = castState[guid]
     local isCasting = info and not info.duration:HasExpired()
-    local targetingPlayer = hasTarget and UnitIsUnit(target, "player")
+    local targetingPlayer = IsPlayerGuid(mobTargetGuid)
 
     if targetingPlayer then
       threatMemory[guid] = true
@@ -326,18 +326,20 @@ pfUI:RegisterModule("nameplates", function ()
     end
   end
 
-  -- Returns true when the type (or the class behind its colour) changed.
+  -- Returns true when the type (or the class or pet flag behind its colour)
+  -- changed. A pet is player-controlled without being a player.
   local function ReadUnitType(plate)
     local unit = plate.unit
     local player = UnitIsPlayer(unit) and true or nil
+    local pet = not player and UnitPlayerControlled(unit) and true or nil
     local unittype = selectionTypes[UnitSelectionType(unit)] or "ENEMY_NPC"
     if player then
       if unittype == "ENEMY_NPC" then unittype = "ENEMY_PLAYER"
       elseif unittype == "FRIENDLY_NPC" then unittype = "FRIENDLY_PLAYER" end
     end
     local class = player and UnitClassBase(unit) or nil
-    if unittype == plate.unittype and class == plate.class then return nil end
-    plate.player, plate.unittype, plate.class = player, unittype, class
+    if unittype == plate.unittype and class == plate.class and pet == plate.pet then return nil end
+    plate.player, plate.pet, plate.unittype, plate.class = player, pet, unittype, class
     plate.friendly = unittype == "FRIENDLY_PLAYER" or unittype == "FRIENDLY_NPC"
     return true
   end
@@ -373,14 +375,21 @@ pfUI:RegisterModule("nameplates", function ()
     UpdateBarColor(plate)
   end
 
+  -- The bar and outline colour of the unit's type. A friendly pet takes its
+  -- own colour, so it doesn't read as a friendly player (or a shaman).
+  local function TypeColor(plate)
+    if plate.pet and plate.friendly then return cfg.petcolor end
+    return cfg.unitcolors[plate.unittype]
+  end
+
   function UpdateBarColor(plate)
     local unittype = plate.unittype
-    local r, g, b, a = unpack(unitcolors[unittype])
+    local r, g, b, a = unpack(TypeColor(plate))
     if plate.class and cfg.classcolor[unittype] then
       r, g, b, a = PFUI_CLASS_COLORS[plate.class]:GetRGBA()
     end
     if plate.tapped then
-      r, g, b, a = .5, .5, .5, .8
+      r, g, b, a = unpack(cfg.tappedcolor)
     end
     if cfg.barcombatstate and plate.combatColor then
       local c = plate.combatColor
@@ -392,6 +401,68 @@ pfUI:RegisterModule("nameplates", function ()
     plate.health:SetStatusBarColor(r, g, b, a)
   end
 
+  -- The health bar's border, drawn by textures on the bar instead of
+  -- CreateBackdrop's extra frame: that frame on every plate cost about 15 FPS
+  -- with 100 plates. It draws what pfUI's backdrop draws, a one-pixel edge
+  -- `inset` outside the bar over the background colour, which reaches a pixel
+  -- past the edge unless the edge is the whole border. Blizzard's border art
+  -- needs the real backdrop.
+  local EDGES = { "top", "bottom", "left", "right" }
+
+  local function LayoutHealthBorder(bar, inset)
+    if C.appearance.border.force_blizz == "1" then
+      CreateBackdrop(bar, inset)
+      return
+    end
+
+    local border = bar.border
+    if not border then
+      border = { bg = bar:CreateTexture(nil, "BACKGROUND") }
+      for _, side in ipairs(EDGES) do border[side] = bar:CreateTexture(nil, "BORDER") end
+      bar.border = border
+    end
+
+    local px = GetPerfectPixel()
+    local o = inset
+    local bgo = math.floor(inset / px + .5) == 1 and o or o + px
+
+    border.bg:ClearAllPoints()
+    border.bg:SetPoint("TOPLEFT", bar, "TOPLEFT", -bgo, bgo)
+    border.bg:SetPoint("BOTTOMRIGHT", bar, "BOTTOMRIGHT", bgo, -bgo)
+    border.bg:SetColorTexture(GetStringColor(C.appearance.border.background))
+
+    border.top:ClearAllPoints()
+    border.top:SetPoint("TOPLEFT", bar, "TOPLEFT", -o, o)
+    border.top:SetPoint("TOPRIGHT", bar, "TOPRIGHT", o, o)
+    border.top:SetHeight(px)
+    border.bottom:ClearAllPoints()
+    border.bottom:SetPoint("BOTTOMLEFT", bar, "BOTTOMLEFT", -o, -o)
+    border.bottom:SetPoint("BOTTOMRIGHT", bar, "BOTTOMRIGHT", o, -o)
+    border.bottom:SetHeight(px)
+    border.left:ClearAllPoints()
+    border.left:SetPoint("TOPLEFT", bar, "TOPLEFT", -o, o - px)
+    border.left:SetPoint("BOTTOMLEFT", bar, "BOTTOMLEFT", -o, -o + px)
+    border.left:SetWidth(px)
+    border.right:ClearAllPoints()
+    border.right:SetPoint("TOPRIGHT", bar, "TOPRIGHT", o, o - px)
+    border.right:SetPoint("BOTTOMRIGHT", bar, "BOTTOMRIGHT", o, -o + px)
+    border.right:SetWidth(px)
+    -- white edges, so SetHealthBorderColor's vertex colour is the colour
+    for _, side in ipairs(EDGES) do
+      border[side]:SetColorTexture(1, 1, 1, 1)
+      border[side]:SetVertexColor(GetStringColor(C.appearance.border.color))
+    end
+  end
+
+  local function SetHealthBorderColor(bar, r, g, b, a)
+    local border = bar.border
+    if not border then
+      bar.backdrop:SetBackdropBorderColor(r, g, b, a)
+      return
+    end
+    for _, side in ipairs(EDGES) do border[side]:SetVertexColor(r, g, b, a) end
+  end
+
   function UpdateBorder(plate)
     local r, g, b, a
     if cfg.outcombatstate then
@@ -400,14 +471,14 @@ pfUI:RegisterModule("nameplates", function ()
     elseif plate.istarget and cfg.targethighlight then
       r, g, b, a = cfg.hlr, cfg.hlg, cfg.hlb, cfg.hla
     elseif cfg.outline[plate.unittype] then
-      r, g, b, a = unpack(unitcolors[plate.unittype])
+      r, g, b, a = unpack(TypeColor(plate))
     else
       r, g, b, a = cfg.br, cfg.bg, cfg.bb, cfg.ba
     end
     local cache = plate.cache
     if r == cache.br and g == cache.bg and b == cache.bb then return end
     cache.br, cache.bg, cache.bb = r, g, b
-    plate.health.backdrop:SetBackdropBorderColor(r, g, b, a)
+    SetHealthBorderColor(plate.health, r, g, b, a)
   end
 
   -- Class colour for friendly players when friendclassnamec is on, the fight
@@ -475,23 +546,22 @@ pfUI:RegisterModule("nameplates", function ()
     return renamed, relayout
   end
 
-  -- Returns true when the layout has to follow: the guild line moved, or a
-  -- totem swapped in place kept its unit while its name and drop spell changed.
   local function ReadName(plate)
     local unit = plate.unit
     local guild = cfg.showguildname and (plate.player and GetGuildInfo(unit) or UnitSubName(unit)) or nil
-    local renamed, relayout = ApplyName(plate, UnitName(unit), guild)
+    return ApplyName(plate, UnitName(unit), guild)
+  end
+
+  -- UNIT_NAME_UPDATE. The layout follows when the guild line moved, or a
+  -- totem swapped in place kept its unit while its name and drop spell changed.
+  local function UpdateName(plate)
+    local renamed, relayout = ReadName(plate)
     if renamed then
       -- a player too high to show a level is looked up by name
       UpdateLevel(plate)
       if plate.creatureType == 11 then relayout = true end
     end
-    return relayout
-  end
-
-  -- UNIT_NAME_UPDATE
-  local function UpdateName(plate)
-    if ReadName(plate) then UpdateLayout(plate) end
+    if relayout then UpdateLayout(plate) end
   end
 
   -- the level, "??" at 0 or below, and the classification's mark
@@ -918,16 +988,14 @@ pfUI:RegisterModule("nameplates", function ()
     end
     castbar.spell:SetText(cfg.spellname and info.spellName or "")
     -- armed exactly while the bar shows
-    if castbar.expiry then castbar.expiry:Cancel() end
-    castbar.expiry = C_Timer.NewTimer(info.duration:GetRemainingDuration(), castbar.onExpire)
+    ArmExpiry(castbar, info.duration:GetRemainingDuration())
     castbar:Show()
   end
 
   function HideCast(plate)
     local castbar = plate.castbar
-    if not castbar.expiry then return end
-    castbar.expiry:Cancel()
-    castbar.expiry = nil
+    if not castbar.expires then return end
+    castbar.expires = nil
     castbar.timer:Disable()
     castbar:Hide()
   end
@@ -985,7 +1053,7 @@ pfUI:RegisterModule("nameplates", function ()
   -- Binding a plate to a unit
   -- ============================================================================
 
-  -- Every unit event the plate listens to, on its own frame against its token.
+  -- Every unit event a plate listens to.
   local PLATE_EVENTS = {
     "UNIT_HEALTH", "UNIT_MAXHEALTH",
     "UNIT_AURA_DELTA",
@@ -1014,17 +1082,38 @@ pfUI:RegisterModule("nameplates", function ()
     UNIT_SPELLCAST_CHANNEL_STOP = OnCastStop,
   }
 
-  local function OnPlateEvent()
-    local handler = plateEvents[event]
-    if handler then handler(this) end
-  end
+  -- One frame hears the plate events for every "nameplateN" token and hands
+  -- each to the plate bound to arg1. The registration is made once and only
+  -- grows, a step of slots at a time, when a bind takes a slot past it:
+  -- registering per bind cost more than the rest of the bind together.
+  local plateEventFrame = CreateFrame("Frame")
+  local SLOT_STEP = 20
+  local slotTokens = {}   -- "nameplate1" .. "nameplateN", the registered units
 
-  -- State the previous occupant left behind
+  plateEventFrame:SetScript("OnEvent", function()
+    local plate = plateByUnit[arg1]
+    if plate then plateEvents[event](plate) end
+  end)
+
+  local function CoverSlot(slot)
+    local n = table.getn(slotTokens)
+    if slot <= n then return end
+    while n < slot do
+      for i = n + 1, n + SLOT_STEP do slotTokens[i] = "nameplate" .. i end
+      n = n + SLOT_STEP
+    end
+    for i = 1, NUM_PLATE_EVENTS do
+      plateEventFrame:RegisterUnitEvent(PLATE_EVENTS[i], unpack(slotTokens))
+    end
+  end
+  CoverSlot(1)
+
+  -- The facts about the previous occupant. What the frame's widgets show
+  -- (plate.cache, the layout key, the name, guild and totem texts) stays: the
+  -- next unit often looks the same, and StylePlate drops it on a restyle.
   local PER_UNIT = {
-    "layout", "mode", "creatureType", "totemSpell", "totemIcon", "totemShown",
-    "hp", "hpmax", "fullhp", "rawname", "levelnum", "guildtext", "guildshown",
-    "guildmine", "unittype", "class", "player", "friendly", "combatColor",
-    "incombat", "tapped",
+    "creatureType", "totemSpell", "totemIcon", "hp", "hpmax", "fullhp",
+    "unittype", "class", "player", "pet", "friendly", "combatColor", "incombat", "tapped",
   }
   local NUM_PER_UNIT = table.getn(PER_UNIT)
 
@@ -1037,6 +1126,8 @@ pfUI:RegisterModule("nameplates", function ()
     ReadUnitType(plate)
     ReadCombatColor(plate)
     ReadName(plate)
+    -- ahead of the health text, which looks a mob up by name and level
+    UpdateLevel(plate)
     ReadHealth(plate)
     UpdateBarColor(plate)
     UpdateBorder(plate)
@@ -1058,9 +1149,6 @@ pfUI:RegisterModule("nameplates", function ()
     if plateByGuid[guid] == plate then plateByGuid[guid] = nil end
     castState[guid] = nil
     threatMemory[guid] = nil
-    -- Drop the subscriptions with the token: this slot is now free and the
-    -- next plate to take it would otherwise feed this frame its events.
-    plate:UnregisterAllEvents()
     HideCast(plate)
     zooming[plate] = nil
     if plate.zoomf and plate.zoomf > 0 then SetZoom(plate, 0) end
@@ -1069,6 +1157,13 @@ pfUI:RegisterModule("nameplates", function ()
     plate.targetToken = nil
     plate.istarget = nil
   end
+
+  -- "nameplateN" -> "nameplateNtarget", built once per slot instead of per bind
+  local targetTokens = setmetatable({}, { __index = function(t, unit)
+    local token = unit .. "target"
+    t[unit] = token
+    return token
+  end })
 
   local function Bind(unit)
     local parent = C_NamePlate.GetNamePlateForUnit(unit)
@@ -1085,21 +1180,15 @@ pfUI:RegisterModule("nameplates", function ()
 
     plate.unit = unit
     plate.guid = guid
-    plate.targetToken = unit .. "target"
+    plate.targetToken = targetTokens[unit]
     plate.istarget = guid == targetGuid
     plateByGuid[guid] = plate
     plateByUnit[unit] = plate
 
-    table.wipe(plate.cache)
     for i = 1, NUM_PER_UNIT do plate[PER_UNIT[i]] = nil end
     for i = 1, table.getn(plate.debuffs) do plate.debuffs[i].cdEffect = nil end
 
-    -- Point this plate's own subscriptions at the token it just took. On a
-    -- recycled frame these replace the previous unit rather than stacking:
-    -- RegisterUnitEvent on an already-filtered registration swaps the units.
-    for i = 1, NUM_PLATE_EVENTS do
-      plate:RegisterUnitEvent(PLATE_EVENTS[i], unit)
-    end
+    CoverSlot(tonumber(strsub(unit, 10)))
 
     -- the unit may already be mid-cast (its START fired before this plate
     -- existed); ongoing casts arrive via the event
@@ -1317,7 +1406,7 @@ pfUI:RegisterModule("nameplates", function ()
     zooming[nameplate] = nil
     SetZoom(nameplate, 0)
 
-    CreateBackdrop(nameplate.health, default_border)
+    LayoutHealthBorder(nameplate.health, default_border)
 
     nameplate.health.text:SetFont(font, font_size - 2, "OUTLINE")
     nameplate.health.text:SetJustifyH(C.nameplates.hptextpos)
@@ -1361,8 +1450,10 @@ pfUI:RegisterModule("nameplates", function ()
     CreateBackdrop(nameplate.castbar.icon, default_border)
 
     -- the anchors above are re-applied by the next layout pass, and the
-    -- colour caches no longer describe what is on screen
+    -- colour caches and the name (abbreviated or not) no longer describe
+    -- what is on screen
     nameplate.layout = nil
+    nameplate.rawname = nil
     table.wipe(nameplate.cache)
   end
 
@@ -1387,12 +1478,6 @@ pfUI:RegisterModule("nameplates", function ()
 
     -- the engine's plates sit under the world frame, outside UIParent's scale
     nameplate:SetScale(UIParent:GetScale())
-
-    -- Each plate watches its own unit. With RegisterUnitEvent the token IS the
-    -- subscription: the event arrives only at the plate it concerns, and
-    -- `this` is already that plate. Bind points the registration at the new
-    -- token; Unbind drops it.
-    nameplate:SetScript("OnEvent", OnPlateEvent)
 
     parent.nameplate = nameplate
     parent:HookScript("OnShow", OnEngineShow)
@@ -1720,21 +1805,12 @@ pfUI:RegisterModule("nameplates", function ()
   local events = {}
 
   events.PLAYER_LOGOUT = function()
-    -- Stop event handling during logout to prevent crash 132. The plates hold
-    -- their own unit subscriptions, so silencing this frame alone would leave
-    -- them dispatching through logout. Leaving the world destroys the units
-    -- before PLAYER_LOGOUT fires, and a destroyed plate already dropped its
-    -- events and lost its methods, so only the live ones need silencing.
+    -- Stop event handling during logout to prevent crash 132
     nameplates:UnregisterAllEvents()
     nameplates:SetScript("OnEvent", nil)
+    plateEventFrame:UnregisterAllEvents()
+    plateEventFrame:SetScript("OnEvent", nil)
     driver:SetScript("OnUpdate", nil)
-    for parent in pairs(registry) do
-      local plate = parent.nameplate
-      if plate and plate.UnregisterAllEvents then
-        plate:UnregisterAllEvents()
-        plate:SetScript("OnEvent", nil)
-      end
-    end
   end
 
   events.PLAYER_ENTERING_WORLD = function()
@@ -1796,7 +1872,6 @@ pfUI:RegisterModule("nameplates", function ()
     local plate = targetGuid and plateByGuid[targetGuid]
     if plate then UpdateCombo(plate) end
   end
-  events.UNIT_COMBO_POINTS = events.PLAYER_COMBO_POINTS
 
   events.PLAYER_REGEN_DISABLED = function()
     playerInCombat = true
@@ -1849,9 +1924,7 @@ pfUI:RegisterModule("nameplates", function ()
   end
 
   for name in pairs(events) do
-    if name == "UNIT_COMBO_POINTS" then
-      nameplates:RegisterUnitEvent(name, "player")
-    elseif name == "UNIT_SPELLCAST_INTERRUPTIBLE" or name == "UNIT_SPELLCAST_NOT_INTERRUPTIBLE" then
+    if name == "UNIT_SPELLCAST_INTERRUPTIBLE" or name == "UNIT_SPELLCAST_NOT_INTERRUPTIBLE" then
       nameplates:RegisterUnitEvent(name, "target", "focus")
     else
       nameplates:RegisterEvent(name)

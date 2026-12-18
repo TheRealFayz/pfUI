@@ -115,8 +115,9 @@ local function ScanFrameAuras(frame, filter, buf, max)
   return n
 end
 
--- C_UnitAuras.UnitAuraBySlot for the frame:
--- name, icon, count, dispelType, duration, expirationTime
+-- C_UnitAuras.UnitAuraBySlot for the frame: name, icon, count, dispelType,
+-- duration, expirationTime, and the rest of its values for a real unit, the
+-- 16th being the auraInstanceID. A sample stops at the sixth.
 local function FrameAura(frame, slot)
   local sample = frame.sample
   if not sample then return C_UnitAuras.UnitAuraBySlot(frame.label .. frame.id, slot) end
@@ -130,6 +131,29 @@ local function FrameAura(frame, slot)
   end
   if not aura then return end
   return aura.name, aura.icon, aura.count, aura.dispelType, aura.duration, aura.expirationTime
+end
+
+-- An aura block's Filter Mode, as the nameplates have it: "whitelist" shows
+-- only the listed names, "blacklist" every aura but them. UpdateConfig stores
+-- the list as a set of lowercased names on the block, so names match
+-- case-blind; no set means every aura shows.
+local function SetAuraFilter(icons, mode, list)
+  icons.whitelist = mode == "whitelist"
+  if mode == "none" then
+    icons.filter = nil
+    return
+  end
+
+  icons.filter = {}
+  for _, name in pairs({strsplit("#", list)}) do
+    if name ~= "" then icons.filter[strlower(name)] = true end
+  end
+end
+
+local function AuraPassesFilter(icons, name)
+  local set = icons.filter
+  if not set then return true end
+  return (set[strlower(name)] or false) == icons.whitelist
 end
 
 -- Aura block corner -> { icon anchor point, x direction, y direction, below frame }
@@ -199,6 +223,59 @@ local function StartAuraTimers(icons)
   while icons[i] and icons[i]:IsShown() do
     local dur = icons[i].auraDuration
     CooldownFrame_SetTimer(icons[i].cd, icons[i].auraStart, dur, dur > 0 and 1 or 0)
+    i = i + 1
+  end
+end
+
+-- Fills an aura block's icons with the unit's auras under `filter` ("HELPFUL"
+-- or "HARMFUL", optionally "|PLAYER"), skipping those the block's Filter Mode
+-- hides, up to `limit` icons, and hides the rest. One GetAuraSlots enumeration,
+-- then a positional read per slot id: allocates nothing and never re-walks the
+-- aura array per icon. A Filter Mode can skip auras, so the scan then reads
+-- past the limit.
+--
+-- An icon keeps the aura's index in the `filter` list as its id, the tooltip's
+-- and cancel click's fallback (C_UnitAuras lists the player's own auras first,
+-- so the HARMFUL|PLAYER list is a prefix of the HARMFUL list: same index), and
+-- its slot id for RetimeAuras. Own auras leading the list lead the shown icons
+-- too; when they're drawn larger, `icons.own` counts the ones shown.
+local function FillAuraBlock(unit, icons, filter, limit)
+  local harmful = strfind(filter, "HARMFUL")
+  limit = tonumber(limit)
+
+  local owntotal = 0
+  if icons.ownsize ~= icons.size then
+    owntotal = ScanFrameAuras(unit, harmful and "HARMFUL|PLAYER" or "HELPFUL|PLAYER", auraSlots)
+  end
+
+  local n = ScanFrameAuras(unit, filter, auraSlots, not icons.filter and limit or nil)
+  local shown, own = 0, 0
+  for k=1, n do
+    if shown == limit or not icons[shown + 1] then break end
+
+    local name, icon, count, dispelType, duration, expirationTime, _, _, _, _, _, _, _, _, _, auraInstanceID = FrameAura(unit, auraSlots[k])
+    if name and AuraPassesFilter(icons, name) then
+      shown = shown + 1
+      if k <= owntotal then own = own + 1 end
+
+      local button = icons[shown]
+      button.id = k
+      button.slot = auraSlots[k]
+      button.auraInstanceID = auraInstanceID
+      button.texture:SetTexture(icon)
+      button.stacks:SetText(count > 1 and count or "")
+      button.auraStart, button.auraDuration = GetAuraTimer(duration, expirationTime)
+      if harmful then
+        button.backdrop:SetBackdropBorderColor(GetDispelColor(dispelType):GetRGBA())
+      end
+      button:Show()
+    end
+  end
+  icons.own = own
+
+  local i = shown + 1
+  while icons[i] do
+    icons[i]:Hide()
     i = i + 1
   end
 end
@@ -292,7 +369,14 @@ local function BuffOnEnter()
 
   local unit = parent.label .. parent.id
   GameTooltip:SetOwner(this, "ANCHOR_BOTTOMRIGHT")
-  GameTooltip:SetUnitAura(unit, this.id, "HELPFUL")
+  -- by index for an out-of-range member, whose auras have no instance ID, and
+  -- for every aura until pfUI requires the ClassicAPI release whose
+  -- UnitAuraBySlot returns it
+  if this.auraInstanceID then
+    GameTooltip:SetUnitAuraByAuraInstanceID(unit, this.auraInstanceID)
+  else
+    GameTooltip:SetUnitAura(unit, this.id, "HELPFUL")
+  end
 
   if IsShiftKeyDown() then
     local aura = C_UnitAuras.GetAuraDataByIndex(unit, this.id, "HELPFUL")
@@ -323,9 +407,14 @@ local function DebuffOnEnter()
   local unitstr = this:GetParent().label .. this:GetParent().id
   GameTooltip:SetOwner(this, "ANCHOR_BOTTOMRIGHT")
 
-  -- C_UnitAuras lists the player's own auras first, so the selfdebuff
-  -- (HARMFUL|PLAYER) list is a prefix of the HARMFUL list: same index.
-  GameTooltip:SetUnitAura(unitstr, this.id, "HARMFUL")
+  -- by index as for the buffs. C_UnitAuras lists the player's own auras
+  -- first, so the selfdebuff (HARMFUL|PLAYER) list is a prefix of the HARMFUL
+  -- list: same index.
+  if this.auraInstanceID then
+    GameTooltip:SetUnitAuraByAuraInstanceID(unitstr, this.auraInstanceID)
+  else
+    GameTooltip:SetUnitAura(unitstr, this.id, "HARMFUL")
+  end
 end
 
 local function DebuffOnLeave()
@@ -340,16 +429,10 @@ local function DebuffOnClick()
 end
 
 -- Every enabled unit frame. Group, target and pet events re-check a frame's
--- visibility in OnEvent, and UNIT_TARGET does for a chained unit (another
--- unit's target). No event reports a unit going out of sight, though, and a
--- pet (the frames with a tick) or a chained unit can, so a timer re-checks
--- those frames, hidden ones included.
+-- visibility in OnEvent, UNIT_TARGET does for a chained unit (another unit's
+-- target), and UNIT_VISIBILITY_CHANGED does when its unit, or a link of its
+-- chain, comes into sight or leaves it (RegisterSightEvents).
 local visibilityframes = {}
-C_Timer.NewTicker(.2, function()
-  for frame in pairs(visibilityframes) do
-    if frame.tick or frame.chain then frame:UpdateVisibility() end
-  end
-end)
 
 -- Re-check every unit frame, for the changes no event reports: unlock mode
 -- and /pftest, which also lift the range and offline fade.
@@ -368,12 +451,14 @@ local VISIBILITY_EVENTS = {
   PLAYER_TARGET_CHANGED = true,
   UNIT_PET = true,
   UNIT_TARGET = true, -- a link of a chained frame's unit retargeted
+  UNIT_VISIBILITY_CHANGED = true, -- the unit or a link came into sight or left
 }
 
--- The units of a chain that unit events name by token, whatever nampower does
--- with its GUID events: the focus, and the focus's target, whose unit events
--- ClassicAPI fires as "focustarget" from the unit's own fields.
-local CHAIN_TOKENS = { focus = true, focustarget = true }
+-- The units of a chain that unit events name by token: the focus, and the
+-- targets of your target, your focus and your pet, whose unit events
+-- ClassicAPI fires as "targettarget", "focustarget" and "pettarget" from the
+-- unit's own fields. A frame for any other chained unit follows its GUID.
+local CHAIN_TOKENS = { focus = true, targettarget = true, focustarget = true, pettarget = true }
 
 -- The events a frame hears hidden or not: the visibility events that concern
 -- the unit it was created for (raid.lua remaps a raid frame's label, so this is
@@ -408,8 +493,6 @@ local function RegisterShownEvents(frame)
   for i = 1, table.getn(SHOWN_EVENTS) do
     frame:RegisterEvent(SHOWN_EVENTS[i])
   end
-  -- label=pet; the player's own pet only, not every pet in view
-  frame:RegisterUnitEvent("UNIT_HAPPINESS", "pet")
 end
 
 -- ============================================================================
@@ -430,9 +513,34 @@ end
 -- sees every attacker, not only the ones some token reaches. The server
 -- clears a unit's target when it dies or stops attacking. A unit that comes
 -- into view mid-fight fires nothing until it retargets, so it is noted when a
--- token first reaches it; one that leaves view fires nothing either, so
--- UnitHasAggro drops the attackers that are gone.
+-- token first reaches it. One that leaves view is let go at once: the
+-- attackers' GUIDs are registered for UNIT_VISIBILITY_CHANGED.
 local attacking = {}
+
+-- Point the attackers' UNIT_VISIBILITY_CHANGED at the GUIDs `attacking` holds
+-- now, at most once a frame however many attackers come and go.
+local sight = CreateFrame("Frame")
+local sightguids = {}
+local sightqueued
+local function RegisterSight()
+  sightqueued = nil
+  local n = 0
+  for attacker in pairs(attacking) do
+    n = n + 1
+    sightguids[n] = attacker
+  end
+  for i = table.getn(sightguids), n + 1, -1 do sightguids[i] = nil end
+  if n > 0 then
+    sight:RegisterGUIDEvent("UNIT_VISIBILITY_CHANGED", unpack(sightguids))
+  else
+    sight:UnregisterGUIDEvent("UNIT_VISIBILITY_CHANGED")
+  end
+end
+local function QueueSight()
+  if sightqueued then return end
+  sightqueued = true
+  RunNextFrame(RegisterSight)
+end
 
 -- note what `unit` attacks now, and tell the old and the new victim. The
 -- target is reached through the GUID: not every token takes a "target"
@@ -440,13 +548,28 @@ local attacking = {}
 local function NoteAttacker(unit)
   local attacker = UnitGUID(unit)
   if not attacker then return end
+  local old = attacking[attacker]
+  -- a unit that cannot attack the player attacks no friendly unit either
+  -- (a mind-controlled or dueling one can attack the player); most
+  -- UNIT_TARGET in a raid are the raid's own
+  if not old and not UnitCanAttack(attacker, "player") then return end
   local victim = attacker .. "target"
   victim = UnitCanAttack(attacker, victim) and UnitIsFriend(victim, "player") and UnitGUID(victim) or nil
-  local old = attacking[attacker]
   if victim == old then return end
   attacking[attacker] = victim
+  if not old or not victim then QueueSight() end
   pfUI.events:TriggerEvent("aggro:changed", old, victim)
 end
+
+-- an attacker that left view attacks no one in it; one that comes back is
+-- noted again when a token reaches it
+sight:SetScript("OnEvent", function()
+  local old = not arg2 and attacking[arg1]
+  if not old then return end
+  attacking[arg1] = nil
+  QueueSight()
+  pfUI.events:TriggerEvent("aggro:changed", old, nil)
+end)
 
 -- the number of hostile units attacking the friendly `unit`
 function pfUI.api.UnitHasAggro(unit)
@@ -455,13 +578,8 @@ function pfUI.api.UnitHasAggro(unit)
 
   local count = 0
   for attacker, victim in pairs(attacking) do
-    if victim == guid then
-      if UnitGUID(attacker .. "target") == guid then
-        count = count + 1
-      else
-        -- out of view, where nothing fires
-        attacking[attacker] = nil
-      end
+    if victim == guid and UnitGUID(attacker .. "target") == guid then
+      count = count + 1
     end
   end
   return count
@@ -479,7 +597,10 @@ pfUI.events:RegisterFrameEventAndCallback("UPDATE_MOUSEOVER_UNIT", function() No
 pfUI.events:RegisterFrameEventAndCallback("NAME_PLATE_UNIT_ADDED", function(_, unit) NoteAttacker(unit) end)
 
 -- a loading screen leaves every attacker behind
-pfUI.events:RegisterFrameEventAndCallback("PLAYER_ENTERING_WORLD", function() attacking = {} end)
+pfUI.events:RegisterFrameEventAndCallback("PLAYER_ENTERING_WORLD", function()
+  attacking = {}
+  QueueSight()
+end)
 
 -- a frame showing the old or the new victim redraws its aggro
 pfUI.events:RegisterCallback("aggro:changed", function(_, old, new)
@@ -640,33 +761,40 @@ function pfUI.uf:UpdateVisibility()
   -- VISIBILITY_EVENTS that bring it back are registered plainly.
   --
   -- A chained unit -- another unit's target, "targettarget" or "party1target"
-  -- -- has no token that unit events name, so the frame follows it by GUID,
-  -- which nampower fires every unit event with too, unless its GUID events
-  -- are off or filtered. The focus's target is named (CHAIN_TOKENS), so that
-  -- frame follows its token instead. It follows the unit only while
-  -- the client has it: a link's target can be out of sight, and its coming
-  -- back is then a new unit too. The unit changes with no event of its own
-  -- whenever a link of the chain retargets; UNIT_TARGET on every link reports
-  -- that (RegisterChainEvents), and the GUID compare turns it into the full
-  -- refresh a new unit needs.
-  self.chain = visibility ~= "hide" and unitstr:match("^(.+)target$") or nil
+  -- -- is named by unit events only when it is one of CHAIN_TOKENS; that frame
+  -- follows its token. Any other chained unit has no token, so its frame
+  -- follows the unit's GUID (ClassicAPI's RegisterGUIDEvent). Either follows
+  -- the unit only while the client has it: a link's target can be out of sight,
+  -- and its coming back is then a new unit too. The unit changes with no event
+  -- of its own whenever a link of the chain retargets; UNIT_TARGET on every
+  -- link reports that (RegisterChainEvents), and the GUID compare turns it
+  -- into the full refresh a new unit needs.
+  --
+  -- An empty raid or raid pet slot (id 0) follows nothing: "raid0" is no unit
+  -- token, and RegisterUnitEvent with no token it knows registers plainly, so
+  -- the slot would hear every unit's events.
+  local inuse = visibility ~= "hide" and self.id ~= 0
+  self.chain = inuse and unitstr:match("^(.+)target$") or nil
   if self.chain then
     local guid = UnitName(unitstr) and UnitGUID(unitstr)
     if guid ~= self.unitguid then pfUI.uf:QueueUpdate(self, "full") end
     self.unitguid = guid
-    self:RegisterUnitEvents(guid and CHAIN_TOKENS[unitstr] and unitstr or guid)
+    local token = guid and CHAIN_TOKENS[unitstr] and unitstr or nil
+    self:RegisterUnitEvents(token or guid, not token)
   else
     -- A pet frame's token gets the pet's unit events, but a new pet behind it
-    -- (summoned, or remapped by raid.lua) comes with none of its own; the
-    -- visibility timer's GUID compare turns it into the full refresh.
+    -- (summoned, or remapped by raid.lua) comes with none of its own; UNIT_PET
+    -- or raid.lua runs this, and the GUID compare turns it into the full
+    -- refresh.
     if self.tick then
       local guid = UnitGUID(unitstr)
       if guid ~= self.unitguid then pfUI.uf:QueueUpdate(self, "full") end
       self.unitguid = guid
     end
-    self:RegisterUnitEvents(visibility ~= "hide" and unitstr or nil)
+    self:RegisterUnitEvents(inuse and unitstr or nil)
   end
   self:RegisterChainEvents(self.chain)
+  self:RegisterSightEvents(inuse and unitstr or nil)
 
   -- vanilla visibility
   if visibility == "hide" then
@@ -694,7 +822,6 @@ function pfUI.uf:UpdateVisibility()
       end
       self:Show()
     else
-      self.lastUnit = nil
       self:Hide()
     end
   end
@@ -719,8 +846,7 @@ local CAST_EVENTS = {
 local GroupCastbarMixin = {}
 
 function GroupCastbarMixin:Clear()
-  if self.expiry then self.expiry:Cancel() end
-  self.expiry, self.isChannel = nil, nil
+  self.expires, self.isChannel = nil, nil
   self:Hide()
 end
 
@@ -764,8 +890,7 @@ function GroupCastbarMixin:Refresh(castGUID)
     isChannel and Enum.StatusBarTimerDirection.RemainingTime or Enum.StatusBarTimerDirection.ElapsedTime)
 
   -- a member out of range can miss its STOP, so the bar also clears at its end
-  if self.expiry then self.expiry:Cancel() end
-  self.expiry = C_Timer.NewTimer(duration:GetRemainingDuration(), self.onExpire)
+  ArmExpiry(self, duration:GetRemainingDuration())
   self:Show()
 end
 
@@ -880,6 +1005,27 @@ function pfUI.uf:UpdateConfig()
   f.glow:SetPoint("TOPLEFT", f, "TOPLEFT", -6 - default_border,6 + default_border)
   f.glow:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", 6 + default_border,-6 - default_border)
   f.glow:Hide()
+
+  local hr, hg, hb, ha = GetStringColor(f.config.hovercolor)
+  hr, hg, hb, ha = tonumber(hr), tonumber(hg), tonumber(hb), tonumber(ha)
+  f.hover:ClearAllPoints()
+  if f.config.hoverhighlight == "glow" then
+    f.hover:SetFrameLevel(base)
+    f.hover:SetBackdrop(glow2)
+    f.hover:SetPoint("TOPLEFT", f, "TOPLEFT", -6 - default_border, 6 + default_border)
+    f.hover:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", 6 + default_border, -6 - default_border)
+  else
+    -- over the bars' backdrops, under the texts
+    local edge = 2 * GetPerfectPixel()
+    f.hover:SetFrameLevel(base + 15)
+    f.hover:SetBackdrop({ edgeFile = "Interface\\BUTTONS\\WHITE8X8", edgeSize = edge })
+    f.hover:SetPoint("TOPLEFT", f, "TOPLEFT", -default_border - edge, default_border + edge)
+    f.hover:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", default_border + edge, -default_border - edge)
+  end
+  f.hover:SetBackdropBorderColor(hr, hg, hb, ha)
+  f.hover.hp:SetColorTexture(hr, hg, hb, ha)
+  f.hover.power:SetColorTexture(hr, hg, hb, ha)
+  pfUI.uf.SetHover(f, false)
 
   f.combat:SetSize(tonumber(f.config.squaresize), tonumber(f.config.squaresize))
   f.combat:ClearAllPoints()
@@ -1071,7 +1217,7 @@ function pfUI.uf:UpdateConfig()
 
   -- range fade: UnitInRange's answer comes as an event, a UnitXP threshold
   -- has none and is polled. With the 40y check off a frame fades by sight,
-  -- which UNIT_DISTANCE_CHECK_UPDATE reports.
+  -- which UNIT_VISIBILITY_CHANGED reports.
   local fade = f.config.faderange == "1" and C.unitframes.rangecheck == "1"
   local unitxp = C.unitframes.rangecheck_mode == "unitxp" and _G.UnitXP
   f.rangeevent = fade and not unitxp or nil
@@ -1232,6 +1378,7 @@ function pfUI.uf:UpdateConfig()
     f.buffs.gapx = aura_border + tonumber(f.config.buffspacingx)
     f.buffs.gapy = aura_border + tonumber(f.config.buffspacingy)
     f.buffs.own = 0
+    SetAuraFilter(f.buffs, f.config.bufffilter, f.config["buff" .. f.config.bufffilter])
 
     for i=1, 32 do
       if i > tonumber(f.config.bufflimit) then break end
@@ -1254,7 +1401,6 @@ function pfUI.uf:UpdateConfig()
       f.buffs[i].cd = f.buffs[i].cd or CreateCooldown(f.buffs[i], "aura", f.config, "aura_timers", f.buffs[i]:GetName() .. "Cooldown")
       f.buffs[i].cd:SetFrameLevel(base + 14)
 
-      f.buffs[i].id = i
       f.buffs[i]:Hide()
 
       CreateBackdrop(f.buffs[i], default_border)
@@ -1284,6 +1430,7 @@ function pfUI.uf:UpdateConfig()
     f.debuffs.gapx = aura_border + tonumber(f.config.debuffspacingx)
     f.debuffs.gapy = aura_border + tonumber(f.config.debuffspacingy)
     f.debuffs.own = 0
+    SetAuraFilter(f.debuffs, f.config.debufffilter, f.config["debuff" .. f.config.debufffilter])
 
     for i=1, 32 do
       if i > tonumber(f.config.debufflimit) then break end
@@ -1307,7 +1454,6 @@ function pfUI.uf:UpdateConfig()
       f.debuffs[i].cd = f.debuffs[i].cd or CreateCooldown(f.debuffs[i], "aura", f.config, "aura_timers", f.debuffs[i]:GetName() .. "Cooldown")
       f.debuffs[i].cd:SetFrameLevel(base + 14)
 
-      f.debuffs[i].id = i
       f.debuffs[i]:Hide()
 
       CreateBackdrop(f.debuffs[i], default_border)
@@ -1330,7 +1476,7 @@ function pfUI.uf:UpdateConfig()
     -- that dropped the unit filters along with the registrations, so the
     -- caches have to go too or the next UpdateVisibility believes they are
     -- still set
-    f.eventunit, f.chainkey = nil, nil
+    f.eventunit, f.chainkey, f.sightkey = nil, nil, nil
     f:Hide()
   end
 end
@@ -1348,7 +1494,25 @@ function pfUI.uf.OnHide()
       this:UnregisterEvent(SHOWN_EVENTS[i])
     end
   end
-  this:UnregisterEvent("UNIT_HAPPINESS")
+  -- a frame hidden under the cursor gets no OnLeave
+  pfUI.uf.SetHover(this, false)
+end
+
+-- The mouseover highlight in the style the frame's `hoverhighlight` picks:
+-- "tint" washes its bars, "border" and "glow" frame it.
+function pfUI.uf.SetHover(f, shown)
+  local mode = shown and f.config.hoverhighlight or "0"
+  f.hover:SetShown(mode == "border" or mode == "glow")
+  f.hover.hp:SetShown(mode == "tint")
+  f.hover.power:SetShown(mode == "tint")
+end
+
+function pfUI.uf.OnEnter()
+  pfUI.uf.SetHover(this, true)
+end
+
+function pfUI.uf.OnLeave()
+  pfUI.uf.SetHover(this, false)
 end
 
 function pfUI.uf.OnEvent()
@@ -1356,9 +1520,9 @@ function pfUI.uf.OnEvent()
   if event == "PLAYER_LOGOUT" then
     this:UnregisterAllEvents()
     this:SetScript("OnEvent", nil)
-    -- the visibility timer keeps ticking, so leaving this frame on its list
-    -- would have UpdateVisibility re-register the unit events we just
-    -- dropped -- straight back into the crash 132 this branch prevents
+    -- UpdateAllVisibility walks this list, so leaving this frame on it would
+    -- have UpdateVisibility re-register the unit events we just dropped --
+    -- straight back into the crash 132 this branch prevents
     visibilityframes[this] = nil
     return
   end
@@ -1426,17 +1590,15 @@ function pfUI.uf.OnEvent()
     pfUI.uf:QueueUpdate(this, "full")
   elseif this.label == "player" and (event == "PLAYER_AURAS_CHANGED" or event == "PLAYER_EQUIPMENT_CHANGED") then
     pfUI.uf:QueueUpdate(this, "aura")
-  elseif this.label == "pet" and event == "UNIT_HAPPINESS" then
-    pfUI.uf:QueueUpdate(this, "full")
   elseif event == "UNIT_IN_RANGE_UPDATE" then
     -- registered for the frame's unit alone, and fired in the filter's lower
     -- case spelling, which a GUID's compare below would miss
     pfUI.uf:RefreshUnitState(this)
   -- UNIT_XXX Events. RegisterUnitEvents means arg1 can only be the unit this
   -- frame follows -- its token, or a chained unit's GUID; the compare is kept
-  -- for the case the filter sits out, which is when arg1 is not a string. These
-  -- events fire once per token that resolves to the unit AND once with the raw
-  -- GUID, so filtering on one of the two never wakes the frame twice.
+  -- for the case the filter sits out, which is when arg1 is not a string.
+  -- nampower's raw-GUID events reach neither kind of registration, so no
+  -- event wakes a frame twice.
   elseif arg1 and arg1 == this.eventunit then
     if event == "UNIT_PORTRAIT_UPDATE" or event == "UNIT_MODEL_CHANGED" then
       pfUI.uf:QueueUpdate(this, "portrait")
@@ -1452,9 +1614,15 @@ function pfUI.uf.OnEvent()
       end
     elseif event == "UNIT_POWER_UPDATE" or event == "UNIT_MAXPOWER" then
       -- every power of the unit reports, a cat druid's mana regen too; redraw
-      -- for the one the bar shows, and for mana under a druid mana bar
+      -- for the one the bar shows, for mana under a druid mana bar, and for
+      -- the player's pet's happiness, which the icon and the pet colours show
       local _, shown = UnitPowerType(arg1)
-      if arg2 == shown or (arg2 == "MANA" and this.druidmana) then
+      if arg2 == "HAPPINESS" then
+        if this.label == "pet" then
+          pfUI.uf:QueueUpdate(this, "indicators")
+          pfUI.uf:QueueUpdate(this, "base")
+        end
+      elseif arg2 == shown or (arg2 == "MANA" and this.druidmana) then
         pfUI.uf:QueueUpdate(this, "base")
       end
     elseif event == "UNIT_FACTION" then
@@ -1463,7 +1631,7 @@ function pfUI.uf.OnEvent()
       pfUI.uf:QueueUpdate(this, "base")
     elseif event == "UNIT_FLAGS" then
       pfUI.uf:QueueUpdate(this, "combat")
-    elseif event == "UNIT_DISTANCE_CHECK_UPDATE" then
+    elseif event == "UNIT_VISIBILITY_CHANGED" then
       -- the portrait trades the question mark for the model, the frame fades
       -- by sight, and an attacker that left with the member is let go
       pfUI.uf:QueueUpdate(this, "portrait")
@@ -1482,6 +1650,14 @@ function pfUI.uf.OnEvent()
     end
   end
 end
+
+-- 3D portraits a drain may still load: SetUnit reads the model from disk on
+-- the spot, and a roster change or a pull asks for many at once
+local modelbudget = 0
+
+-- Drains run so far: a hidden model that RefreshUnit found in sight is shown
+-- from a later drain than the one that asked (model.showdrain).
+local drains = 0
 
 -- Drain the update flags the events set, then hand a 3D portrait its unit.
 -- A frame that is not on screen keeps its flags; OnShow flushes them.
@@ -1535,29 +1711,89 @@ local function Flush(frame)
     end
   end
 
-  -- a model takes its unit only once it is on screen, so it waits for this
+  -- a model takes its unit only once it is on screen, so it waits for this;
+  -- one loads per frame, and the others wait for the next. A hidden model
+  -- RefreshUnit found in sight is shown here too, from the drain after the
+  -- one that asked: not in the frame where the client created the unit.
   local model = frame.portrait and frame.portrait.model
-  if model and model.update then
-    model.lastUnit = UnitName(model.update)
-    model:SetUnit(model.update)
-    model:SetCamera(0)
-    model.update = nil
+  if model and (model.update or model.showdrain) then
+    if modelbudget > 0 and model.showdrain ~= drains then
+      modelbudget = modelbudget - 1
+      if model.showdrain then
+        model.showdrain = nil
+        frame.portrait.tex:Hide()
+        model:Show()
+      end
+      if model.update then
+        model.guid = UnitGUID(model.update)
+        model:SetUnit(model.update)
+        model:SetCamera(0)
+        model.update = nil
+      end
+    else
+      pfUI.uf:QueueUpdate(frame)
+    end
   end
 end
 
+-- The frames waiting for their flush on the next frame, which merges the
+-- events a unit fires together into one refresh. The first frame queued
+-- schedules the drain, the rest join its list; queueing a frame used to make
+-- a closure and a timer, one of each for nearly every unit event in a raid.
+local pending, spare, npending = {}, {}, 0
+
+-- A drain stops once FLUSH_BUDGET ms have passed (one flush always runs): a
+-- raid's event burst flushed in one frame took 9-11 ms. debugprofilestop is
+-- 1.12's millisecond clock; only differences of it are read.
+local FLUSH_BUDGET = 2
+
+local function Drain()
+  -- swapped out first: a flush may queue its frame again, which then lands
+  -- in the fresh list for the next frame
+  local list, count = pending, npending
+  pending, spare, npending = spare, list, 0
+  modelbudget = 1
+  drains = drains + 1
+  local deadline = debugprofilestop() + FLUSH_BUDGET
+  for i = 1, count do
+    local frame = list[i]
+    list[i] = nil
+    -- one frame's error must not strand the rest of the list as queued
+    securecallfunction(Flush, frame)
+
+    -- over the budget: the frames not flushed yet (still `queued`) go to the
+    -- front of the pending list, in their order, ahead of the ones queued
+    -- meanwhile, and a drain is scheduled unless one already is
+    if i < count and debugprofilestop() >= deadline then
+      local left = count - i
+      for j = npending, 1, -1 do pending[j + left] = pending[j] end
+      for j = 1, left do
+        pending[j] = list[i + j]
+        list[i + j] = nil
+      end
+      if npending == 0 then RunNextFrame(Drain) end
+      npending = npending + left
+      return
+    end
+  end
+end
+
+local UPDATE_FLAGS = {
+  full = "update_full", base = "update_base", aura = "update_aura",
+  auratime = "update_auratime", portrait = "update_portrait",
+  indicators = "update_indicators", combat = "update_combat",
+}
+
 -- Flag `kind` ("full", "base", "aura", "auratime", "portrait", "indicators",
 -- "combat", or nil for none) for the frame's next flush, and schedule that
--- flush: the next frame, or within 0.1s for the raid and party frames, which
--- batch their bursts.
+-- flush.
 function pfUI.uf:QueueUpdate(frame, kind)
-  if kind then frame["update_" .. kind] = true end
+  if kind then frame[UPDATE_FLAGS[kind]] = true end
   if frame.queued then return end
   frame.queued = true
-  if frame.label == "raid" or frame.label == "party" then
-    C_Timer.After(.1, function() Flush(frame) end)
-  else
-    RunNextFrame(function() Flush(frame) end)
-  end
+  npending = npending + 1
+  pending[npending] = frame
+  if npending == 1 then RunNextFrame(Drain) end
 end
 
 -- Size the incoming-heal overlay from libpredict's heals and the unit's
@@ -1617,9 +1853,9 @@ end)
 -- routes through its "UNIT_XXX Events" branch. These are not registered here:
 -- UpdateVisibility owns them, because it owns the frame's unit (below).
 --
--- UNIT_PET and UNIT_HAPPINESS are deliberately absent. Their branches key on
--- the frame's label, and UNIT_PET's arg1 is the pet's OWNER ("player" for a
--- "pet" frame), so filtering them by the frame's own unit would drop them.
+-- UNIT_PET is deliberately absent. Its branch keys on the frame's label, and
+-- its arg1 is the pet's OWNER ("player" for a "pet" frame), so filtering it by
+-- the frame's own unit would drop it.
 local UNIT_EVENTS = {
   "UNIT_DISPLAYPOWER",
   "UNIT_HEALTH", "UNIT_MAXHEALTH",
@@ -1633,11 +1869,12 @@ local UNIT_EVENTS = {
 -- durations and says what changed; its generic power events name the power, so
 -- a frame skips the ones it does not draw. Both fire for tokens only, and not
 -- as "focustarget", so a chained unit keeps 1.12's events instead. A group
--- member's connection and sight come with them, and a chained unit has
--- neither event.
+-- member's connection comes with them, and a chained unit has no such event.
+-- Sight is RegisterSightEvents': UNIT_VISIBILITY_CHANGED fires for a member's
+-- token too, so UNIT_DISTANCE_CHECK_UPDATE would only report it twice.
 local TOKEN_EVENTS = {
   "UNIT_AURA_DELTA", "UNIT_POWER_UPDATE", "UNIT_MAXPOWER",
-  "UNIT_CONNECTION", "UNIT_DISTANCE_CHECK_UPDATE",
+  "UNIT_CONNECTION",
 }
 local GUID_EVENTS = {
   "UNIT_AURA",
@@ -1647,82 +1884,141 @@ local GUID_EVENTS = {
   "UNIT_FOCUS",
 }
 
--- Point this frame's unit-event subscriptions at `unit` (a token, or a chained
--- unit's GUID), or drop them when the frame has no unit. Cheap to call
--- repeatedly: it no-ops unless the unit actually changed, which matters
--- because every refresh runs UpdateVisibility.
-function pfUI.uf:RegisterUnitEvents(unit)
-  if self.eventunit == unit then return end
-  self.eventunit = unit
+-- Subscribe the frame to `event` for `unit`: a token (RegisterUnitEvent), or
+-- with `byguid` a GUID (RegisterGUIDEvent), dropping the other kind; or drop
+-- both for no unit.
+local function SetUnitEvent(frame, event, unit, byguid)
+  if not unit then
+    frame:UnregisterEvent(event)
+    frame:UnregisterGUIDEvent(event)
+  elseif byguid then
+    frame:UnregisterEvent(event)
+    frame:RegisterGUIDEvent(event, unit)
+  else
+    frame:UnregisterGUIDEvent(event)
+    frame:RegisterUnitEvent(event, unit)
+  end
+end
+
+-- Point this frame's unit-event subscriptions at `unit` -- a token, or with
+-- `byguid` the GUID of a chained unit that no token names -- or drop them when
+-- the frame has no unit. Cheap to call repeatedly: it no-ops unless the unit
+-- actually changed, which matters because every refresh runs UpdateVisibility.
+function pfUI.uf:RegisterUnitEvents(unit, byguid)
+  byguid = unit and byguid or nil
+  if self.eventunit == unit and self.eventbyguid == byguid then return end
+  self.eventunit, self.eventbyguid = unit, byguid
 
   for i = 1, table.getn(UNIT_EVENTS) do
-    if unit then
-      self:RegisterUnitEvent(UNIT_EVENTS[i], unit)
-    else
-      self:UnregisterEvent(UNIT_EVENTS[i])
-    end
+    SetUnitEvent(self, UNIT_EVENTS[i], unit, byguid)
   end
 
   local events, other = TOKEN_EVENTS, GUID_EVENTS
   if self.chain then events, other = other, events end
   for i = 1, table.getn(other) do
-    self:UnregisterEvent(other[i])
+    SetUnitEvent(self, other[i], nil)
   end
   for i = 1, table.getn(events) do
-    if unit then
-      self:RegisterUnitEvent(events[i], unit)
-    else
-      self:UnregisterEvent(events[i])
-    end
+    SetUnitEvent(self, events[i], unit, byguid)
   end
 
   -- UNIT_COMBAT rides along only while the frame draws combat feedback text,
   -- and UNIT_IN_RANGE_UPDATE only while it fades by UnitInRange, since
-  -- ClassicAPI checks each unit registered for it every frame; it takes a GUID
-  -- too. UpdateConfig clears eventunit when it toggles either, so the next
-  -- UpdateVisibility re-runs this.
-  if unit and self.combatfeedback then
-    self:RegisterUnitEvent("UNIT_COMBAT", unit)
-  else
-    self:UnregisterEvent("UNIT_COMBAT")
-  end
-  if unit and self.rangeevent then
-    self:RegisterUnitEvent("UNIT_IN_RANGE_UPDATE", unit)
-  else
-    self:UnregisterEvent("UNIT_IN_RANGE_UPDATE")
-  end
+  -- ClassicAPI checks each unit registered for it every frame. UpdateConfig
+  -- clears eventunit when it toggles either, so the next UpdateVisibility
+  -- re-runs this.
+  SetUnitEvent(self, "UNIT_COMBAT", self.combatfeedback and unit, byguid)
+  SetUnitEvent(self, "UNIT_IN_RANGE_UPDATE", self.rangeevent and unit, byguid)
 
-  if self.castbar then self.castbar:SetUnit(self.config.castbar == "1" and unit or nil) end
+  -- the group cast bar follows a token
+  if self.castbar then
+    self.castbar:SetUnit(self.config.castbar == "1" and not byguid and unit or nil)
+  end
 end
 
 -- Point this frame's UNIT_TARGET subscription at every link of its chained
 -- unit, whose `owner` is the unit it is the target of -- for
 -- "targettargettarget" the links are "targettarget" and "target" -- or drop it
--- when `owner` is nil. By GUID, since the inner links are no token that events
--- name, save the ones in CHAIN_TOKENS. Cheap to call repeatedly: it
--- re-registers only when a link changed.
-local chainlinks = {}
+-- when `owner` is nil. By token for a link that is no chain ("target",
+-- "party1", "pet") or one of CHAIN_TOKENS, by GUID for any other link the
+-- client has. Cheap to call repeatedly: it re-registers only when the links
+-- changed.
+local chainlinks, chainguids = {}, {}
 function pfUI.uf:RegisterChainEvents(owner)
-  local n, key = 0, nil
+  local n, g, key = 0, 0, nil
   while owner do
-    local guid = UnitGUID(owner)
-    if guid then
-      local link = CHAIN_TOKENS[owner] and owner or guid
+    local inner = owner:match("^(.+)target$")
+    local link
+    if CHAIN_TOKENS[owner] or not inner then
+      link = owner
       n = n + 1
       chainlinks[n] = link
-      key = key and key .. link or link
+    else
+      link = UnitGUID(owner)
+      if link then
+        g = g + 1
+        chainguids[g] = link
+      end
     end
-    owner = owner:match("^(.+)target$")
+    if link then key = key and key .. "," .. link or link end
+    owner = inner
   end
 
   if key == self.chainkey then return end
   self.chainkey = key
 
-  if key then
-    for i = table.getn(chainlinks), n + 1, -1 do chainlinks[i] = nil end
+  for i = table.getn(chainlinks), n + 1, -1 do chainlinks[i] = nil end
+  for i = table.getn(chainguids), g + 1, -1 do chainguids[i] = nil end
+  if n > 0 then
     self:RegisterUnitEvent("UNIT_TARGET", unpack(chainlinks))
   else
     self:UnregisterEvent("UNIT_TARGET")
+  end
+  if g > 0 then
+    self:RegisterGUIDEvent("UNIT_TARGET", unpack(chainguids))
+  else
+    self:UnregisterGUIDEvent("UNIT_TARGET")
+  end
+end
+
+-- Point this frame's UNIT_VISIBILITY_CHANGED subscription at the units whose
+-- coming into sight or leaving it changes what the frame shows, or drop it for
+-- nil: a unit that is no chain by its token, which names it out of sight too
+-- ("party1", "partypet2"); a chained unit and every link of its chain by GUID,
+-- since a chain token stops naming a unit that left, and the inner links can
+-- leave sight while the unit stays. Cheap to call repeatedly: it re-registers
+-- only when the units changed.
+local sightguids = {}
+function pfUI.uf:RegisterSightEvents(unitstr)
+  local n, key = 0, nil
+  if unitstr and unitstr:match("^(.+)target$") then
+    local unit = unitstr
+    while unit do
+      local guid = UnitGUID(unit)
+      if guid then
+        n = n + 1
+        sightguids[n] = guid
+        key = key and key .. "," .. guid or guid
+      end
+      unit = unit:match("^(.+)target$")
+    end
+  else
+    key = unitstr
+  end
+
+  if key == self.sightkey then return end
+  self.sightkey = key
+
+  for i = table.getn(sightguids), n + 1, -1 do sightguids[i] = nil end
+  if n > 0 then
+    self:UnregisterEvent("UNIT_VISIBILITY_CHANGED")
+    self:RegisterGUIDEvent("UNIT_VISIBILITY_CHANGED", unpack(sightguids))
+  elseif key then
+    self:UnregisterGUIDEvent("UNIT_VISIBILITY_CHANGED")
+    self:RegisterUnitEvent("UNIT_VISIBILITY_CHANGED", key)
+  else
+    self:UnregisterEvent("UNIT_VISIBILITY_CHANGED")
+    self:UnregisterGUIDEvent("UNIT_VISIBILITY_CHANGED")
   end
 end
 
@@ -1799,6 +2095,8 @@ function pfUI.uf:EnableScripts()
 
   f:SetScript("OnShow", pfUI.uf.OnShow)
   f:SetScript("OnHide", pfUI.uf.OnHide)
+  f:SetScript("OnEnter", pfUI.uf.OnEnter)
+  f:SetScript("OnLeave", pfUI.uf.OnLeave)
   f:SetScript("OnEvent", pfUI.uf.OnEvent)
 
   visibilityframes[f] = true
@@ -1846,6 +2144,7 @@ function pfUI.uf:CreateUnitFrame(unit, id, config, tick, preview)
   f.EnableEvents     = pfUI.uf.EnableEvents
   f.RegisterUnitEvents = pfUI.uf.RegisterUnitEvents
   f.RegisterChainEvents = pfUI.uf.RegisterChainEvents
+  f.RegisterSightEvents = pfUI.uf.RegisterSightEvents
   f.EnableClickCast  = pfUI.uf.EnableClickCast
   f.GetColor         = pfUI.uf.GetColor
 
@@ -1889,6 +2188,14 @@ function pfUI.uf:CreateUnitFrame(unit, id, config, tick, preview)
   fade:SetDuration(1.3)
   fade:SetSmoothing("IN_OUT")
   f.glow.pulse:Play()
+
+  -- the mouseover highlight: a frame for the border and glow, and a wash over
+  -- each bar's fill that stays under the icons on it
+  f.hover = CreateFrame("Frame", nil, f)
+  f.hover.hp = f.hp.bar:CreateTexture(nil, "OVERLAY")
+  f.hover.hp:SetAllPoints()
+  f.hover.power = f.power.bar:CreateTexture(nil, "OVERLAY")
+  f.hover.power:SetAllPoints()
 
   f.combat =CreateFrame("Frame", nil, f.hp.bar)
   f.combat.tex = f.combat:CreateTexture(nil, "OVERLAY")
@@ -1941,7 +2248,8 @@ function pfUI.uf:CreateUnitFrame(unit, id, config, tick, preview)
   f.portrait = CreateFrame("Frame", "pfPortrait" .. f.label .. f.id, f)
   f.portrait.tex = f.portrait:CreateTexture("pfPortraitTexture" .. f.label .. f.id, "OVERLAY")
   f.portrait.model = CreateFrame("PlayerModel", "pfPortraitModel" .. f.label .. f.id, f.portrait)
-  f.portrait.model.next = CreateFrame("PlayerModel", nil, nil)
+  -- a model that drops its model on hide reloads it from disk on every show
+  f.portrait.model:SetKeepModelOnHide(true)
   f.feedbackText = f:CreateFontString("pfHitIndicator" .. f.label .. f.id, "OVERLAY", "NumberFontNormalHuge")
 
   -- Fade the combat feedback text in, hold it, and fade it out -- the timing
@@ -1985,7 +2293,7 @@ function pfUI.uf:CreateUnitFrame(unit, id, config, tick, preview)
     -- that dropped the unit filters along with the registrations, so the
     -- caches have to go too or the next UpdateVisibility believes they are
     -- still set
-    f.eventunit, f.chainkey = nil, nil
+    f.eventunit, f.chainkey, f.sightkey = nil, nil, nil
     f:Hide()
   end
 
@@ -2193,6 +2501,202 @@ local function ShowPortraitTexture(portrait, unitstr)
 
   portrait.tex:Show()
   portrait.model:Hide()
+  portrait.model.showdrain = nil
+end
+
+-- Animated health bar colors. Each theme is a "Health Bar Color" choice,
+-- stored by its id. The bar's color moves through `colors` (RRGGBB) and back
+-- to the first one in `period` seconds. A second color, `spread` of a loop
+-- ahead, fades in toward the far end of the bar. Bars with the same theme
+-- stay in step. The color follows a smooth curve through `colors` at an even
+-- speed. Colors of one lightness keep the bar from going brighter and darker
+-- as it changes.
+pfUI.uf.colorthemes = {
+  -- 12 hues at OKLCH lightness 0.72, each as saturated as sRGB allows
+  { id = "rainbow", name = "Rainbow", period = 6, spread = 67 / 360,
+    colors = { "ff7362", "f08503", "ca9e01", "9ab201", "01c556", "05bfa6",
+               "01b9ce", "01b0fe", "809fff", "b489ff", "ff3efb", "ff67a2" } },
+}
+
+do
+  local themes = {}
+  for _, theme in ipairs(pfUI.uf.colorthemes) do
+    themes[theme.id] = theme
+  end
+
+  -- OKLab: two colors that are the same distance apart look the same
+  -- amount different, and a curve through it has no muddy middles
+  local function ToOKLab(hex)
+    local color = CreateColorFromRGBHexString(hex)
+    local function linear(c)
+      return c <= 0.04045 and c / 12.92 or ((c + 0.055) / 1.055) ^ 2.4
+    end
+    local r, g, b = linear(color.r), linear(color.g), linear(color.b)
+    local l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b) ^ (1 / 3)
+    local m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b) ^ (1 / 3)
+    local s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b) ^ (1 / 3)
+    return 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+           1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+           0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+  end
+
+  local function FromOKLab(L, a, b)
+    local l = (L + 0.3963377774 * a + 0.2158037573 * b) ^ 3
+    local m = (L - 0.1055613458 * a - 0.0638541728 * b) ^ 3
+    local s = (L - 0.0894841775 * a - 1.2914855480 * b) ^ 3
+    local function encode(c)
+      c = Clamp(c, 0, 1)
+      return c <= 0.0031308 and c * 12.92 or 1.055 * c ^ (1 / 2.4) - 0.055
+    end
+    return CreateColor(
+      encode( 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
+      encode(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
+      encode(-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s), 1)
+  end
+
+  local STEPS = 48 -- straight steps in a loop; a group holds 99 orders
+
+  -- The steps of a theme's loop, made once: points on a closed Catmull-Rom
+  -- curve through the colors in OKLab, each step timed by how far the color
+  -- moves, so the color changes at an even speed with no corners.
+  local function GetSteps(theme)
+    if theme.steps then return theme.steps end
+
+    local count = #theme.colors
+    local curves = {}
+    for i = 1, 3 do
+      curves[i] = C_CurveUtil.CreateCurve()
+      curves[i]:SetType(Enum.LuaCurveType.Cubic)
+    end
+    -- the colors at 0 to count-1, and the ones around the ends at -1, count
+    -- and count+1, so the curve closes smoothly
+    for x = -1, count + 1 do
+      local L, a, b = ToOKLab(theme.colors[(x + count) % count + 1])
+      curves[1]:AddPoint(x, L)
+      curves[2]:AddPoint(x, a)
+      curves[3]:AddPoint(x, b)
+    end
+
+    local points, distances, total = {}, {}, 0
+    for i = 0, STEPS do
+      local x = count * i / STEPS
+      points[i] = { curves[1]:Evaluate(x), curves[2]:Evaluate(x), curves[3]:Evaluate(x) }
+      if i > 0 then
+        local p, q = points[i - 1], points[i]
+        distances[i] = math.sqrt((q[1] - p[1]) ^ 2 + (q[2] - p[2]) ^ 2 + (q[3] - p[3]) ^ 2)
+        total = total + distances[i]
+      end
+    end
+
+    theme.steps = {}
+    for i = 1, STEPS do
+      theme.steps[i] = {
+        from = FromOKLab(unpack(points[i - 1])),
+        to = FromOKLab(unpack(points[i])),
+        duration = total > 0 and theme.period * distances[i] / total or theme.period / STEPS,
+      }
+    end
+    return theme.steps
+  end
+
+  -- fills a group with a loop of VertexColor animations through the steps
+  local function BuildLoop(group, theme)
+    group:RemoveAnimations()
+    for i, data in ipairs(GetSteps(theme)) do
+      local step = group:CreateAnimation("VertexColor")
+      step:SetOrder(i)
+      step:SetDuration(data.duration)
+      step:SetStartColor(data.from)
+      step:SetEndColor(data.to)
+    end
+    group:SetLooping("REPEAT")
+    -- a throttled group steps 30 times a second, which shows on a slow fade
+    group:SetIgnoreFramerateThrottle(true)
+  end
+
+  -- plays both loops at the position that the clock gives, so that all bars
+  -- of a theme show the same colors
+  local function Sync(state)
+    local theme = state.theme
+    local now = GetTime()
+    state.fill:Restart(false, now % theme.period)
+    state.second:Restart(false, (now + theme.spread * theme.period) % theme.period)
+  end
+
+  -- the second color is clear where the bar starts to fill and full at
+  -- the far end of the bar
+  local function UpdateFade(bar, state)
+    local vertical = bar:GetOrientation() == "VERTICAL"
+    local edge = vertical ~= (bar:GetReverseFill() and true or false) and 1 or 0
+    local length = vertical and bar:GetHeight() or bar:GetWidth()
+    if state.edge == edge and state.vertical == vertical and state.length == length then return end
+    state.edge, state.vertical, state.length = edge, vertical, length
+
+    state.clip:ClearAlphaGradient()
+    state.clip:SetAlphaGradient(edge, vertical and CreateVector2D(0, length) or CreateVector2D(length, 0))
+  end
+
+  -- The second color is a copy of the bar texture over the fill. The
+  -- texture covers the whole bar, and the frame around it cuts it to the
+  -- fill, so it has the same pixels as the fill.
+  local function CreateState(bar)
+    local fill = bar:GetStatusBarTexture()
+    local state = { fill = fill:CreateAnimationGroup() }
+
+    state.clip = CreateFrame("Frame", nil, bar)
+    state.clip:SetFrameLevel(bar:GetFrameLevel())
+    state.clip:SetClipsChildren(true)
+    state.clip:SetAllPoints(fill)
+
+    state.tex = state.clip:CreateTexture(nil, "ARTWORK")
+    state.tex:SetAllPoints(bar)
+    state.second = state.tex:CreateAnimationGroup()
+
+    bar:HookScript("OnSizeChanged", function()
+      if state.theme then UpdateFade(bar, state) end
+    end)
+    bar:HookScript("OnShow", function()
+      if state.theme then Sync(state) end
+    end)
+
+    return state
+  end
+
+  -- Gives a status bar the theme with this id, or no theme for an id that
+  -- is not one. Without a theme, the bar keeps its last color until the
+  -- next SetStatusBarColor. Returns whether the bar has a theme.
+  function pfUI.uf:SetColorTheme(bar, id)
+    local theme = themes[id]
+    local state = bar.colortheme
+    if not state then
+      if not theme then return false end
+      state = CreateState(bar)
+      bar.colortheme = state
+    end
+
+    if not theme then
+      if state.theme then
+        state.theme = nil
+        state.fill:Stop()
+        state.second:Stop()
+        state.clip:Hide()
+      end
+      return false
+    end
+
+    -- the bar texture and the fill direction can change with the config
+    state.tex:SetTexture(bar:GetStatusBarTexture():GetTexture())
+    UpdateFade(bar, state)
+
+    if state.theme ~= theme then
+      state.theme = theme
+      BuildLoop(state.fill, theme)
+      BuildLoop(state.second, theme)
+      state.clip:Show()
+      Sync(state)
+    end
+    return true
+  end
 end
 
 function pfUI.uf:RefreshUnit(unit, component)
@@ -2223,85 +2727,16 @@ function pfUI.uf:RefreshUnit(unit, component)
 
   -- buffs
   if unit.buffs and ( component == "all" or component == "aura" ) then
-    -- one GetAuraSlots enumeration per refresh, then a positional read per
-    -- slot id: allocates nothing and never re-walks the aura array per icon
-    ScanFrameAuras(unit, "HELPFUL", auraSlots, unit.config.bufflimit)
-    for i=1, unit.config.bufflimit do
-      if not unit.buffs[i] then break end
-
-      local name, icon, count, _, duration, expirationTime = FrameAura(unit, auraSlots[i])
-
-      if name then
-        unit.buffs[i].slot = auraSlots[i]
-        unit.buffs[i].texture:SetTexture(icon)
-        unit.buffs[i]:Show()
-
-        if count > 1 then
-          unit.buffs[i].stacks:SetText(count)
-        else
-          unit.buffs[i].stacks:SetText("")
-        end
-
-        unit.buffs[i].auraStart, unit.buffs[i].auraDuration = GetAuraTimer(duration, expirationTime)
-      else
-        unit.buffs[i]:Hide()
-      end
-    end
-
-    -- own buffs lead the list; count them only when they're drawn larger
-    if unit.buffs.ownsize ~= unit.buffs.size then
-      unit.buffs.own = ScanFrameAuras(unit, "HELPFUL|PLAYER", auraSlots, unit.config.bufflimit)
-    end
+    FillAuraBlock(unit, unit.buffs, "HELPFUL", unit.config.bufflimit)
   end
 
   -- debuffs
   if unit.debuffs and ( component == "all" or component == "aura" ) then
-    local texture, stacks, dtype
-    local selfdebuff = unit.config.selfdebuff
-
     -- selfdebuff narrows to player-cast harmful auras via the PLAYER filter.
     -- Player-frame debuffs aren't gated on it (it'd hide most party-applied
-    -- effects on you). One GetAuraSlots enumeration per refresh; the i-th slot
-    -- is the i-th aura of the filtered list, so `i` stays the tooltip index.
-    local filter = (unit.label ~= "player" and selfdebuff == "1") and "HARMFUL|PLAYER" or "HARMFUL"
-    ScanFrameAuras(unit, filter, auraSlots, unit.config.debufflimit)
-
-    for i=1, unit.config.debufflimit do
-      if not unit.debuffs[i] then break end
-
-      -- positional read by slot id allocates nothing
-      local name, icon, count, dispelType, duration, expirationTime = FrameAura(unit, auraSlots[i])
-      if name then
-        texture, stacks, dtype = icon, count, dispelType
-      else
-        texture, stacks, dtype = nil, 0, nil
-      end
-
-      unit.debuffs[i].texture:SetTexture(texture)
-
-      local dispelColor = C_UnitAuras.GetAuraDispelTypeColor(dtype or "")
-      unit.debuffs[i].backdrop:SetBackdropBorderColor(dispelColor:GetRGBA())
-
-      if texture then
-        unit.debuffs[i].slot = auraSlots[i]
-        unit.debuffs[i]:Show()
-
-        unit.debuffs[i].auraStart, unit.debuffs[i].auraDuration = GetAuraTimer(duration, expirationTime)
-
-        if stacks > 1 then
-          unit.debuffs[i].stacks:SetText(stacks)
-        else
-          unit.debuffs[i].stacks:SetText("")
-        end
-      else
-        unit.debuffs[i]:Hide()
-      end
-    end
-
-    -- own debuffs lead the list; count them only when they're drawn larger
-    if unit.debuffs.ownsize ~= unit.debuffs.size then
-      unit.debuffs.own = ScanFrameAuras(unit, "HARMFUL|PLAYER", auraSlots, unit.config.debufflimit)
-    end
+    -- effects on you).
+    local filter = (unit.label ~= "player" and unit.config.selfdebuff == "1") and "HARMFUL|PLAYER" or "HARMFUL"
+    FillAuraBlock(unit, unit.debuffs, filter, unit.config.debufflimit)
   end
 
   -- timers start after the layout so each cooldown text is sized to its icon
@@ -2373,7 +2808,7 @@ function pfUI.uf:RefreshUnit(unit, component)
         indicator[debuff].tex:SetAllPoints(indicator[debuff])
 
         if indicator.size ~= indicator[debuff].size or disptype ~= indicator[debuff].disp then
-          local dispelColor = C_UnitAuras.GetAuraDispelTypeColor(debuff)
+          local dispelColor = GetDispelColor(debuff)
           if disptype == "4" then
             indicator[debuff].tex:SetTexture(pfUI.media["img:"..debuff])
             indicator[debuff].tex:SetVertexColor(dispelColor:GetRGBA())
@@ -2518,6 +2953,7 @@ function pfUI.uf:RefreshUnit(unit, component)
     if C.unitframes.portraitstyle ~= "3d" then
       ShowPortraitTexture(unit.portrait, unitstr)
     elseif not UnitIsVisible(unitstr) or not FrameIsConnected(unit) then
+      unit.portrait.model.showdrain = nil
       if unit.config.portrait == "bar" then
         unit.portrait.tex:Hide()
         unit.portrait.model:Hide()
@@ -2529,6 +2965,8 @@ function pfUI.uf:RefreshUnit(unit, component)
         unit.portrait.model:SetModelScale(4.25)
         unit.portrait.model:SetPosition(0, 0, -1)
         unit.portrait.model:SetModel("Interface\\Buttons\\talktomequestionmark.mdx")
+        -- the unit is off the model: it loads again once in sight
+        unit.portrait.model.guid = nil
       end
     else
       if unit.config.portrait == "bar" then
@@ -2536,20 +2974,25 @@ function pfUI.uf:RefreshUnit(unit, component)
       else
         unit.portrait:SetAlpha(1)
       end
-      unit.portrait.tex:Hide()
-      unit.portrait.model:Show()
-
-      if component == "portrait" then
-        -- regular portrait update after event
-        unit.portrait.model.update = unitstr
-      else
-        -- detect portrait change without events
-        unit.portrait.model.next:SetUnit(unitstr)
-        if unit.portrait.model.lastUnit ~= UnitName(unitstr) or unit.portrait.model:GetModel() ~= unit.portrait.model.next:GetModel() then
-          unit.portrait.model.update = unitstr
-        end
+      -- Showing a hidden model draws the one it kept (~40 ms), and this often
+      -- runs in the frame where the client creates the unit that came into
+      -- sight (150-500 ms of its own): the flush shows the model on a later
+      -- frame, within its one-model budget, and the texture stays until then.
+      local model = unit.portrait.model
+      if model:IsShown() then
+        unit.portrait.tex:Hide()
+      elseif not model.showdrain then
+        model.showdrain = drains
       end
-      if unit.portrait.model.update then pfUI.uf:QueueUpdate(unit) end
+
+      -- A model loads only for another unit, or after UNIT_PORTRAIT_UPDATE or
+      -- UNIT_MODEL_CHANGED (a shapeshift, a mount), which bring "portrait".
+      -- Checking for a change by loading the unit into a second model read it
+      -- from disk on every full refresh.
+      if component == "portrait" or model.guid ~= UnitGUID(unitstr) then
+        model.update = unitstr
+      end
+      if model.update or model.showdrain then pfUI.uf:QueueUpdate(unit) end
     end
   end
 
@@ -2636,7 +3079,12 @@ function pfUI.uf:RefreshUnit(unit, component)
       b = (cb*perc) + (b*(1-perc))
     end
 
-    unit.hp.bar:SetStatusBarColor(r, g, b, a)
+    -- a tapped unit keeps its grey bar
+    local tapped = UnitIsTapped(unitstr) and not UnitIsTappedByPlayer(unitstr)
+    local theme = not custom_active and not tapped and custom
+    if not pfUI.uf:SetColorTheme(unit.hp.bar, theme) then
+      unit.hp.bar:SetStatusBarColor(r, g, b, a)
+    end
 
     -- set powerbar color
     local mana = unit.config.defcolor == "0" and unit.config.manacolor or C.unitframes.manacolor
